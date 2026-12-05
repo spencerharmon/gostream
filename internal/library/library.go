@@ -30,9 +30,11 @@ type FileStat struct {
 // Size thresholds (bytes). Kept here so both the syncer's accept/reject
 // logic and the external library/add handler share the same band.
 const (
-	Movie4KMinBytes    int64 = 10 * 1024 * 1024 * 1024 // 10 GB
-	Movie4KMaxBytes    int64 = 60 * 1024 * 1024 * 1024 // 60 GB
-	Movie1080pMinBytes int64 = 4 * 1024 * 1024 * 1024  // 4 GB
+	Movie4KMinBytes int64 = 10 * 1024 * 1024 * 1024 // 10 GB
+	Movie4KMaxBytes int64 = 60 * 1024 * 1024 * 1024 // 60 GB
+	// 1 GB: a 4 GB floor rejected nearly every normal 1080p encode (YTS ~2 GB, x265 2-4 GB) so
+	// only multi-film packs passed (Yojimbo 2026-12).
+	Movie1080pMinBytes int64 = 1 * 1024 * 1024 * 1024  // 1 GB
 	Movie1080pMaxBytes int64 = 20 * 1024 * 1024 * 1024 // 20 GB
 	EpisodeMinBytes    int64 = 1                       // effectively no minimum
 	EpisodeMaxBytes    int64 = 30 * 1024 * 1024 * 1024 // 30 GB

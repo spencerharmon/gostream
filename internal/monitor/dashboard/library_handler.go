@@ -10,7 +10,6 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
-	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -526,6 +525,12 @@ func selectRequestedFile(req *addRequest, files []library.FileStat, is4K bool) (
 				if f.Length < minSize || f.Length > maxSize {
 					return library.FileStat{}, "no_valid_files"
 				}
+				// A stored selection from an older validation may name another film in a pack.
+				if library.IsMultiFeature(files) {
+					if tOK, yOK := library.MovieFileMatches(f.Path, req.Title, req.Year); !tOK || !yOK {
+						return library.FileStat{}, "target_movie_not_found"
+					}
+				}
 			} else {
 				if f.Length < library.EpisodeMinBytes || f.Length > library.EpisodeMaxBytes {
 					return library.FileStat{}, "no_valid_files"
@@ -540,12 +545,7 @@ func selectRequestedFile(req *addRequest, files []library.FileStat, is4K bool) (
 		return library.FileStat{}, "selected_file_missing"
 	}
 	if req.Type == "movie" {
-		videoFiles := library.FilterVideoFiles(files, is4K)
-		if len(videoFiles) == 0 {
-			return library.FileStat{}, "no_valid_files"
-		}
-		sort.Slice(videoFiles, func(i, j int) bool { return videoFiles[i].Length > videoFiles[j].Length })
-		return videoFiles[0], ""
+		return library.SelectMovieFile(files, req.Title, req.Year, is4K)
 	}
 	bestFile, ok := library.SelectEpisodeFile(files, req.Season, req.Episode)
 	if !ok {
