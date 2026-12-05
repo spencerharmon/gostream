@@ -275,23 +275,19 @@ func (c *Cache) cleanPieces() {
 	// would block up to 1s on waitAvailable() before priorities were updated.
 	c.refreshPriorities()
 
-	// V138: Throttle eviction to at most once per second,
-	// unless we are near capacity (>90%)
+	// Serialize the throttle read as well as its write. Concurrent cleanup
+	// triggers must not race on lastClean before they attempt the eviction lock.
+	if !c.muRemove.TryLock() {
+		return
+	}
+	defer c.muRemove.Unlock()
 	now := time.Now()
 	if now.Sub(c.lastClean) < time.Second && c.filled < (c.capacity*9)/10 {
 		return
 	}
-
-	// V94: Use TryLock to avoid goroutine pile-up during high-speed streaming
-	if !c.muRemove.TryLock() {
-		return
-	}
 	c.isRemove.Store(true)
 	c.lastClean = now
-	defer func() {
-		c.isRemove.Store(false)
-		c.muRemove.Unlock()
-	}()
+	defer c.isRemove.Store(false)
 
 	remPieces := c.getRemPieces()
 	if c.filled > c.capacity {
@@ -510,16 +506,15 @@ func (c *Cache) Readers() int {
 
 func (c *Cache) CloseReader(r *Reader) {
 	c.muReaders.Lock()
-	if c.readers == nil || c.isClosed.Load() {
-		c.muReaders.Unlock()
-		return
-	}
+	// Even a cache closed concurrently still owes the underlying reader a Close.
 	r.Close()
 	delete(c.readers, r)
 	c.muReaders.Unlock()
-	safeGo(func() {
-		c.clearPriority()
-	})
+	c.clearPriority()
+	select {
+	case c.cleanTrigger <- struct{}{}:
+	default:
+	}
 }
 
 func (c *Cache) clearPriority() {

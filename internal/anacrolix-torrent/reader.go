@@ -26,6 +26,8 @@ type Reader interface {
 	// Don't wait for pieces to complete and be verified. Read calls return as soon as they can when
 	// the underlying chunks become available.
 	SetResponsive()
+	// SetBackground keeps speculative head/tail/pump reads below demanded reads.
+	SetBackground()
 }
 
 // Piece range by piece index, [begin, end).
@@ -64,9 +66,17 @@ type reader struct {
 	// after a seek or with a new reader at the starting position.
 	reading    bool
 	responsive bool
+	background bool
 }
 
 var _ io.ReadSeekCloser = (*reader)(nil)
+
+func (r *reader) SetBackground() {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.background = true
+	r.t.readersChanged()
+}
 
 func (r *reader) SetResponsive() {
 	r.responsive = true

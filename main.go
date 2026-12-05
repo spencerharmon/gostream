@@ -179,17 +179,11 @@ var readBufferPool *sync.Pool
 var reImdbID = regexp.MustCompile(`"imdb://(tt\d+)"`)
 var reEmptyNumber = regexp.MustCompile(`"(\w+)":\s*,`)
 
-var activeHandles sync.Map      // key: *MkvHandle, value: bool
-var inFlightPrefetches sync.Map // key: "path:offset", value: bool
+var activeHandles sync.Map // key: *MkvHandle, value: bool
 
-// inFlightFetches dedups the sync FetchBlock fallback: concurrent misses in the same chunk
-// share one fetch instead of each running FetchBlock independently.
-var inFlightFetches sync.Map // key: "path:chunkAlignedOffset", value: *fetchFlight
+// inFlightFetches shares only identical file-relative ranges, including failures.
+var inFlightFetches sync.Map // key: hash:fileID:offset:length, value: *fetchFlight
 var fetchFlightDedupCount atomic.Int64
-
-type fetchFlight struct {
-	done chan struct{} // closed by the leader once its result is in raCache
-}
 
 var activePumps sync.Map    // Map[string]*NativePumpState — one pump per file path
 var pumpTimers sync.Map     // key: path, value: *time.Timer
@@ -204,12 +198,16 @@ var pumpCreationMu sync.Mutex
 
 // NativePumpState tracks a shared pump across multiple handles for the same file.
 type NativePumpState struct {
-	cancel           context.CancelFunc
-	reader           *native.NativeReader
-	path             string
-	refCount         int32
-	playerOff        int64       // last known player position, saved on handle release
-	interruptPending atomic.Bool // prevents cascade: only the first handle per seek fires Interrupt()
+	cancel     context.CancelFunc
+	reader     *native.NativeReader
+	path       string
+	refCount   int32
+	playerOff  int64 // last explicit demand; never overwritten by a stale handle release
+	demandMu   sync.Mutex
+	demands    int
+	demandOff  int64
+	demandSeq  uint64
+	readCancel context.CancelFunc
 }
 
 // resolveTargetFile finds the torrent hash and file index for a given URL and size.
@@ -923,7 +921,8 @@ func (n *VirtualMkvNode) Open(ctx context.Context, flags uint32) (fs.FileHandle,
 		h.hash = finalHash
 		h.fileID = fileIdx
 		// Gillian: proactive pump start at Open() — pump ready before first Read().
-		// pumpOnce ensures single start; late rescue path in Read() handles hash=='' case.
+		// pumpOnce ensures a single speculative start. Unresolved reads return a
+		// typed not_loaded outcome; Read must not run an unbounded metadata wake.
 		h.pumpOnce.Do(func() {
 			h.startNativePump(finalHash, fileIdx)
 		})
@@ -945,25 +944,11 @@ func (n *VirtualMkvNode) Open(ctx context.Context, flags uint32) (fs.FileHandle,
 }
 
 // handleState values for MkvHandle.state (atomic.Uint32).
-// A handle transitions one-way: stateWarmup → stateStreaming or stateTailProbe.
+// A handle leaves the head-warmup phase once demand moves beyond it.
 const (
-	stateWarmup    uint32 = 0 // Initial: SSD warmup eligible (TTFF phase)
-	stateStreaming uint32 = 1 // Pump-only streaming; no SSD warmup
-	stateTailProbe uint32 = 2 // Plex scan probe: tail region, stateless FetchBlock
+	stateWarmup    uint32 = 0
+	stateStreaming uint32 = 1
 )
-
-func stateName(s uint32) string {
-	switch s {
-	case stateWarmup:
-		return "WARMUP"
-	case stateStreaming:
-		return "STREAMING"
-	case stateTailProbe:
-		return "TAIL_PROBE"
-	default:
-		return "UNKNOWN"
-	}
-}
 
 type MkvHandle struct {
 	url, path        string
@@ -985,9 +970,8 @@ type MkvHandle struct {
 	hasSlot      bool
 	isWatching   bool
 	hasWarmup    bool          // true if both head+tail warmup available at Open time
-	state        atomic.Uint32 // handleState: stateWarmup | stateStreaming | stateTailProbe
-	// anchorSeeded: h.lastOff was seeded from the persisted resume position (ResumeAnchor)
-	// and the player has not read yet; the first read decides whether the anchor was right.
+	state        atomic.Uint32 // handleState: stateWarmup | stateStreaming
+	// The persisted position is a guess until the first valid read on this handle.
 	anchorSeeded    atomic.Bool
 	pumpOnce        sync.Once
 	isPrimaryHandle bool // true for pump creator and primary reconnects (refCount 0→1)
@@ -1096,7 +1080,6 @@ func (h *MkvHandle) startNativePump(finalHash string, fileIdx int) {
 		if tr := torr.PeekTorrent(finalHash); tr != nil && tr.Torrent != nil {
 			if info := tr.Torrent.Info(); info != nil && info.PieceLength > 0 {
 				pl := int64(info.PieceLength)
-				h.nativeReader.SetPieceLen(pl)
 				raCache.SetPieceLen(h.path, pl)
 			}
 		}
@@ -1129,11 +1112,9 @@ func (h *MkvHandle) startNativePump(finalHash string, fileIdx int) {
 					pbs.mu.RLock()
 					lastSeekOff := pbs.LastSeekOff
 					pbs.mu.RUnlock()
-					// Reject values already in (or past) the tail-probe zone: LastSeekOff is
-					// monotonically increasing at the write site (off > ps.LastSeekOff), so a
-					// single Cues probe near EOF - recorded before the write-site guard above
-					// existed, or from a build that predates it - poisons the value forever;
-					// no real playback position can ever be bigger to overwrite it. Anchoring
+					// Reject values already in (or past) the tail-probe zone. Older builds
+					// advanced LastSeekOff monotonically, so a single Cues probe near EOF
+					// could permanently poison the persisted value. Anchoring
 					// the pump there makes nativePumpChunk see offset >= h.size on its very
 					// first iteration (genuine EOF) - the pump never starts at all. This guard
 					// heals every already-corrupted library entry, not just new writes.
@@ -1217,6 +1198,8 @@ func (h *MkvHandle) startNativePump(finalHash string, fileIdx int) {
 			atomic.StoreInt64(&h.lastOff, resumeOffset)
 		}
 
+		// Seed the shared position too: the pump's ahead-budget is relative to it.
+		atomic.StoreInt64(&sharedState.playerOff, resumeOffset)
 		pumpStart := resumeOffset
 		capturedState := sharedState
 		safeGo(func() {
@@ -1286,216 +1269,56 @@ func (h *MkvHandle) nativePump(ctx context.Context, startOffset int64, sharedSta
 		logger.Printf("[V239] Native Pump Goroutine Ended: %s", filepath.Base(h.path))
 	}()
 
-	chunkSize := raCache.ChunkSize(h.path)
-
-	// Track bytes pumped in this session for the Grace Period Boost
-	pumpedBytes := int64(0)
-	// Align startOffset to chunk boundary
-	offset := (startOffset / chunkSize) * chunkSize
-	// Sticky player position across loop iterations - see the sync block below for why this
-	// can't just be recomputed as a plain MAX every tick.
-	lastKnownPlayerOff := int64(0)
-
+	offset := startOffset
+	var seen uint64
 	for {
-		select {
-		case <-ctx.Done():
-			return
-		default:
-		}
-
-		// Re-read chunkSize each iteration for consistency with raCache's own lookups - not
-		// because it can change mid-pump. SetPieceLen is called exactly once, at pump start
-		// (main.go:1084), only if metadata is already resolved at that moment; if not, this
-		// stays at the ReadAheadBase fallback for the pump's entire lifetime. No late-binding path
-		// exists today - if one is ever added, chunkKey's offset/chunkSize indexing means a
-		// mid-pump size change must purge that path's existing raCache entries first, or stale
-		// keys orphan and double-cache.
-		chunkSize = raCache.ChunkSize(h.path)
-
-		// Release idle slot: confirmed playback gets 2h, background scans get 45s.
-		// Check all handles for this path, not just the pump creator.
-		lastAct := time.Time{}
-		activeHandles.Range(func(key, value interface{}) bool {
-			handle := key.(*MkvHandle)
-			if handle.path == h.path {
-				handle.mu.Lock()
-				if handle.lastActivityTime.After(lastAct) {
-					lastAct = handle.lastActivityTime
-				}
-				handle.mu.Unlock()
-			}
-			return true
-		})
-		// Fallback to pump creator's activity if no active handles found
-		if lastAct.IsZero() {
-			h.mu.Lock()
-			lastAct = h.lastActivityTime
-			h.mu.Unlock()
-		}
-
-		timeoutLimit := 45 * time.Second
-		playbackConfirmedOrInferred := false
-		if val, ok := playbackRegistry.Load(h.path); ok {
-			if ps, ok := val.(*PlaybackState); ok {
-				if ps.GetStatus() {
-					timeoutLimit = 2 * time.Hour
-					playbackConfirmedOrInferred = true
-				} else if ps.IsInferredPlayback() {
-					timeoutLimit = 10 * time.Minute // V750: Inferred playback
-					playbackConfirmedOrInferred = true
-				}
-			}
-		}
-
-		if time.Since(lastAct) > timeoutLimit {
-			logger.Printf("[V262] Idle timeout (%v) for %s - yielding slot", timeoutLimit, filepath.Base(h.path))
+		if ctx.Err() != nil {
 			return
 		}
-
-		// Sync from primary handles (while still fresh) plus secondary (attached) handles once
-		// playback is confirmed/inferred - the false-10GB+-jump risk that motivated primary-only
-		// sync comes from pre-confirmation metadata probes; once the webhook (or inferred
-		// heuristic) has fired, a secondary handle reading like real streaming (isStreaming-
-		// equivalent: lastLen >= StreamingThreshold) and fresh (<30s) is the actual player, just
-		// attached to a pump someone else created (see Read()'s on-the-fly upgrade gate on
-		// !h.hasSlot, which an attached handle never re-enters). Without this, the pump never
-		// follows a player that attached to an existing pump instead of creating it - it just
-		// idles at its own offset while the real playback position races ahead, served entirely
-		// by FetchBlock.
-		//
-		// The primary handle's OWN freshness now matters too: once a real player attaches as
-		// secondary (the exact scenario above), the original primary handle - often just Plex's
-		// initial header probe - goes dormant with a frozen, near-zero lastOff. Treating primary
-		// as unconditionally relevant (as before) meant that on any tick where the secondary's
-		// 30s/5s freshness check happened to narrowly miss (client-side buffering, scheduling
-		// jitter - normal, not rare), the MAX fell back to that stale frozen value, snapping the
-		// pump - correctly per the code, wrongly per reality - all the way back, then immediately
-		// forward again next tick. 6517 forward+backward jump pairs in ~19h of production, most
-		// within the same second: this was thrashing, not occasional resync.
-		//
-		// Fix: track the last tick that found ANY fresh handle (primary now gated too, 60s -
-		// generous vs. the 30s/5s below since a genuinely active primary reads far more often)
-		// and keep that value across ticks where nothing currently qualifies, instead of
-		// collapsing to 0 and firing a bogus reset. The independent idle-timeout check above
-		// still kills the pump outright if the path goes truly dead for longer than that.
-		currentPlayerOff := int64(0)
-		foundFreshHandle := false
-		now := time.Now()
-		activeHandles.Range(func(key, value interface{}) bool {
-			handle := key.(*MkvHandle)
-			if handle.path != h.path {
-				return true
+		sharedState.demandMu.Lock()
+		if sharedState.demands > 0 {
+			sharedState.demandMu.Unlock()
+			select {
+			case <-ctx.Done():
+				return
+			case <-time.After(20 * time.Millisecond):
 			}
-			handle.mu.Lock()
-			lastLen, lastTime, lastActivity := handle.lastLen, handle.lastTime, handle.lastActivityTime
-			handle.mu.Unlock()
-
-			var relevant bool
-			switch {
-			case handle.isPrimaryHandle:
-				relevant = now.Sub(lastActivity) < 60*time.Second
-			case playbackConfirmedOrInferred:
-				// Post-confirmation the freshness window is the real discriminator (the
-				// 30s window can only be satisfied by a handle that keeps reading, i.e.
-				// actual playback); the size gate only needs to exclude metadata crumbs.
-				// StreamingThreshold/4 (32KB) still catches the 64KB reads Synology's
-				// CIFS client makes, which the 128KB gate silently dropped - a far
-				// resume stayed FetchBlock-served with no pump jump at all. False
-				// positives are self-healed by the V284 re-anchor below.
-				relevant = lastLen >= int(gc().StreamingThreshold)/4 && now.Sub(lastTime) < 30*time.Second
-			default:
-				// V284 pre-confirmation adaptive threshold: before the webhook fires (first
-				// 0-5s), a big streaming-sized read from an attached handle already looks like
-				// the real player, not the small metadata probe the primary-only gate exists to
-				// exclude. Tighter freshness (5s vs. 30s post-confirmation) and this only feeds
-				// the one-shot V284 jump below, not sustained sync - the jump is self-limiting
-				// (pump stops itself once within budget), so a wrong guess costs at most one
-				// ReadAheadBudget-sized wasted jump, not a permanently mis-synced pump.
-				relevant = lastLen >= int(gc().StreamingThreshold) && now.Sub(lastTime) < 5*time.Second
-			}
-			if relevant {
-				foundFreshHandle = true
-				if off := atomic.LoadInt64(&handle.lastOff); off > currentPlayerOff {
-					currentPlayerOff = off
-				}
-			}
-			return true
-		})
-		if foundFreshHandle {
-			lastKnownPlayerOff = currentPlayerOff
+			continue
 		}
-		playerOff := lastKnownPlayerOff
-
-		// Snap pump to player position when seek gap exceeds budget, aligned to chunk boundary.
-		// Bidirectional: a wrong guess (e.g. the pre-confirmation V284 threshold firing on a
-		// metadata probe at a far offset) leaves the pump stranded AHEAD of the player for the
-		// whole session, since the forward jump below only fires when playerOff > offset. The
-		// mirrored backward clause re-anchors the pump to the player when it has run away by
-		// more than twice the budget. 2x, not 1x: the pump is DESIGNED to lead the player by
-		// up to one budget and then idle at its hard limit (nativePumpChunk sleeps past
-		// diff>budget) - re-anchoring at 1x made every idle pump bounce 0 -> budget -> 0
-		// forever, re-climbing through already-cached head chunks at microsecond speed
-		// (5+ re-anchors per second in production, 3217 in 20 minutes, pump effectively dead).
-		// Only leads beyond 2x budget are pathological (a stranded pump) and worth a reset.
-		jumpThreshold := int64(gc().ReadAheadBudget)
-		if playerOff > offset+jumpThreshold {
-			jumpTo := (playerOff / chunkSize) * chunkSize
-			if jumpTo < 0 {
-				jumpTo = 0
-			}
-			logger.Printf("[V284] Pump jump: %dMB → %dMB (player at %dMB, gap %dMB)",
-				offset/(1024*1024), jumpTo/(1024*1024), playerOff/(1024*1024),
-				(playerOff-offset)/(1024*1024))
-			offset = jumpTo
-			pumpedBytes = 0 // reset grace period so throttle doesn't fire immediately
-		} else if playerOff > 0 && offset > playerOff+2*jumpThreshold {
-			jumpBack := (playerOff / chunkSize) * chunkSize
-			if jumpBack < 0 {
-				jumpBack = 0
-			}
-			logger.Printf("[V284] Pump re-anchor: %dMB → %dMB (player at %dMB, lead %dMB)",
-				offset/(1024*1024), jumpBack/(1024*1024), playerOff/(1024*1024),
-				(offset-playerOff)/(1024*1024))
-			offset = jumpBack
-			pumpedBytes = 0 // reset grace period so throttle doesn't fire immediately
+		playerOff := atomic.LoadInt64(&sharedState.playerOff)
+		if sharedState.demandSeq != seen {
+			seen = sharedState.demandSeq
+			offset = sharedState.demandOff
+			atomic.StoreInt64(&sharedState.playerOff, offset)
+			playerOff = offset
 		}
-
-		// Throttle background pump after 64MB grace period.
-		if pumpedBytes > 64*1024*1024 {
-			isHealthy := false
-			if val, ok := playbackRegistry.Load(h.path); ok {
-				if ps, ok := val.(*PlaybackState); ok && (ps.GetStatus() || ps.IsInferredPlayback()) {
-					isHealthy = true
-				}
-			}
-
-			if !isHealthy {
-				// Throttle background tasks: 150ms delay between 16MB chunks.
-				time.Sleep(150 * time.Millisecond)
-			}
+		readCtx, cancel := context.WithCancel(ctx)
+		sharedState.readCancel = cancel
+		sharedState.demandMu.Unlock()
+		stop, next := h.nativePumpChunk(readCtx, pumpReader, offset, raCache.ChunkSize(h.path), playerOff)
+		cancel()
+		sharedState.demandMu.Lock()
+		superseded := seen != sharedState.demandSeq
+		sharedState.readCancel = nil
+		sharedState.demandMu.Unlock()
+		if superseded {
+			continue
 		}
-
-		stop, nextOffset := h.nativePumpChunk(pumpReader, offset, chunkSize, playerOff)
 		if stop {
-			// Transient errors (seek interrupt, reconnect, piece timeout): retry until genuine EOF.
-			if offset < h.size {
-				time.Sleep(200 * time.Millisecond)
-				// V286b: reset after each interrupt so subsequent seeks can fire Interrupt()
-				// and ResetShield() again. Without this, interruptPending stays true for the
-				// pump's entire lifetime after the first seek.
-				sharedState.interruptPending.Store(false)
-				continue
-			}
-			return // genuine EOF
+			return
+		} // terminal cause, not an unbounded reconnect loop
+		offset = next
+		h.mu.Lock()
+		last := h.lastActivityTime
+		h.mu.Unlock()
+		if time.Since(last) > 2*time.Hour {
+			return
 		}
-
-		pumpedBytes += (nextOffset - offset)
-		offset = nextOffset
 	}
 }
 
 // nativePumpChunk reads a single chunk from the Native pipe into raCache.
-func (h *MkvHandle) nativePumpChunk(r *native.NativeReader, offset, chunkSize, playerOff int64) (stop bool, nextOffset int64) {
+func (h *MkvHandle) nativePumpChunk(ctx context.Context, r *native.NativeReader, offset, chunkSize, playerOff int64) (stop bool, nextOffset int64) {
 	// Don't pump beyond file size
 	if offset >= h.size {
 		return true, offset
@@ -1525,7 +1348,9 @@ func (h *MkvHandle) nativePumpChunk(r *native.NativeReader, offset, chunkSize, p
 	// chunk like SetWarmupActive already is; both just store atomics, cheap either way.
 	if h.hash != "" {
 		if tr := torr.PeekTorrent(h.hash); tr != nil && tr.Torrent != nil {
-			tr.Torrent.SetPlaybackPressure(diff < budget*20/100, offset)
+			if file, err := tr.ReadFile(ctx, h.fileID); err == nil {
+				tr.Torrent.SetPlaybackPressure(diff < budget*20/100, file.Offset()+offset)
+			}
 		}
 	}
 
@@ -1562,7 +1387,7 @@ func (h *MkvHandle) nativePumpChunk(r *native.NativeReader, offset, chunkSize, p
 	bufPtr := readBufferPool.Get().(*[]byte)
 	defer readBufferPool.Put(bufPtr)
 
-	n, err := r.ReadAt((*bufPtr)[:end-offset], offset)
+	n, err := r.ReadAtContext(ctx, (*bufPtr)[:end-offset], offset)
 	if n > 0 {
 		raCache.Put(h.path, offset, offset+int64(n)-1, (*bufPtr)[:n])
 		if warmup.DiskWarmup != nil && h.hash != "" && offset <= warmup.FileSize {
@@ -1574,33 +1399,11 @@ func (h *MkvHandle) nativePumpChunk(r *native.NativeReader, offset, chunkSize, p
 		return true, offset + int64(n)
 	}
 
-	// A short read (fewer bytes than requested, err==nil) happens when a stream hiccup gets
-	// silently converted to (n, nil) upstream (see native.go ReadAt's ErrUnexpectedEOF handling).
-	// Continuing from offset+n would leave the pump mid-chunk permanently: every Put/skip-check
-	// keys off ChunkSize-aligned offsets, so an unaligned continuation drifts off the chunk grid
-	// for the rest of the pump's lifetime, turning every future chunk boundary into a cache miss.
-	// Snap forward to the next chunk boundary instead; the small gap this skips is filled on demand
-	// by FUSE reads landing in it (native.go's ReadAt handles both small and large forward jumps).
-	got := offset + int64(n)
-	if int64(n) < end-offset {
-		return false, (got/chunkSize + 1) * chunkSize
-	}
-	return false, got
+	return false, offset + int64(n)
 }
 
-// shouldInterruptForSeek returns true for genuine seeks beyond budget.
-// Ignores: new handles (prevOff<=0), Samba header probes (off==0), sequential reads.
-func shouldInterruptForSeek(prevOff, off, budget int64) bool {
-	if prevOff <= 0 || off == 0 {
-		return false
-	}
-	return off > prevOff+budget || prevOff > off+budget
-}
-
-// anchorSeedMismatch reports whether the player's FIRST read on a handle whose position was
-// seeded from the persisted resume anchor (seeded = prevOff) is far enough from it that the
-// pump must be re-anchored to the player. Unlike shouldInterruptForSeek, off == 0 counts:
-// starting from the beginning is the most common way a resume anchor is wrong.
+// anchorSeedMismatch compares the first valid read with the speculative persisted
+// anchor. A head start (off == 0) counts, even when the head is already cached.
 func anchorSeedMismatch(seeded, off, budget int64) bool {
 	if seeded <= 0 {
 		return false
@@ -1608,9 +1411,8 @@ func anchorSeedMismatch(seeded, off, budget int64) bool {
 	return off > seeded+budget || seeded > off+budget
 }
 
-// clearPersistedResumeAnchor zeroes the persisted LastSeekOff (memory + DB) when the player
-// started from the head instead of the stored position. LastSeekOff only ever grows at the
-// write site, so without this one deep read (a seek, a probe) would steer every later start.
+// clearPersistedResumeAnchor clears memory AND the DB on a head start. The normal
+// write site excludes head probes, so it cannot clear an old anchor by itself.
 func clearPersistedResumeAnchor(path string, was int64) {
 	val, ok := playbackRegistry.Load(path)
 	if !ok {
@@ -1629,8 +1431,8 @@ func clearPersistedResumeAnchor(path string, was int64) {
 }
 
 // tailProbeZoneSize returns the adaptive tail-probe zone size for a file of the given size:
-// 5%, clamped to [64MB, 2GB]. Shared by the WARMUP->TAIL_PROBE transition, the LastSeekOff
-// write-site guard, and the ResumeAnchor seed-site guard - a single scanner probe reading MKV
+// 5%, clamped to [64MB, 2GB]. Shared by the LastSeekOff write-site guard
+// and the ResumeAnchor seed-site guard - a single scanner probe reading MKV
 // Cues near the end of a file must never look like a real playback position to any of them.
 func tailProbeZoneSize(size int64) int64 {
 	zone := size / 20 // 5%
@@ -1676,668 +1478,6 @@ func safeGo(fn func()) {
 var _ fs.FileReader = (*MkvHandle)(nil)
 var _ fs.FileReleaser = (*MkvHandle)(nil)
 
-func (h *MkvHandle) Read(fuseCtx context.Context, dest []byte, off int64) (result fuse.ReadResult, errno syscall.Errno) {
-	now := time.Now()
-	timing := &ReadTiming{StartTime: now}
-	defer func() {
-		timing.TotalTime = time.Since(timing.StartTime)
-		globalProfilingStats.RecordRead(timing)
-	}()
-
-	if off >= h.size {
-		return fuse.ReadResultData(nil), 0
-	}
-
-	h.mu.Lock()
-	// Late hash recovery: if Open() failed to resolve (metadata lag), retry now.
-	if h.hash == "" && h.url != "" {
-		if hash, fileID, err := resolveTargetFile(h.url, h.size, h.path); err == nil {
-			h.hash = hash
-			h.fileID = fileID
-			logger.Printf("[LateResolution] Recovered hash for %s: %s", filepath.Base(h.path), h.hash[:8])
-			go h.pumpOnce.Do(func() {
-				h.startNativePump(h.hash, h.fileID)
-			})
-		}
-	}
-
-	readSequence := h.playerActivity.BeginRead(off, now)
-	defer func() {
-		n := 0
-		if errno == 0 && result != nil {
-			n = result.Size()
-		}
-		h.mu.Lock()
-		h.playerActivity.EndRead(readSequence, n, time.Now())
-		h.mu.Unlock()
-	}()
-
-	idleTime := now.Sub(h.lastActivityTime)
-	isFirstBlock := (off == 0) || (idleTime > time.Duration(gc().WarmStartIdleSeconds)*time.Second)
-	h.lastActivityTime = now
-
-	// V750: Update PlaybackState inference tracking
-	if val, ok := playbackRegistry.Load(h.path); ok {
-		if ps, ok := val.(*PlaybackState); ok {
-			ps.mu.Lock()
-			ps.ReadCount++
-			ps.LastReadAt = now
-			// Exclude the tail-probe zone: Plex reads near the end of every file for MKV Cues
-			// before confirming playback, even on a cold library scan the user never watches.
-			// LastSeekOff is monotonically increasing (off > ps.LastSeekOff), so recording a tail
-			// probe here is permanent - no real playback position is ever bigger than the file's
-			// own tail, so it can never overwrite a corrupted value. See ResumeAnchor's seed-site
-			// guard below for the matching read-side fix (this one only stops new corruption).
-			if off > 2*1024*1024 && off < h.size-tailProbeZoneSize(h.size) && off > ps.LastSeekOff {
-				ps.LastSeekOff = off
-			}
-			ps.mu.Unlock()
-		}
-	}
-
-	if now.Sub(h.lastGlobalUpdate) > 1*time.Minute {
-		globalCleanupManager.UpdateActivity(h.path)
-		h.lastGlobalUpdate = now
-	}
-	h.mu.Unlock()
-
-	prevOff := atomic.LoadInt64(&h.lastOff)
-	atomic.StoreInt64(&h.lastOff, off)
-
-	// Transition WARMUP→STREAMING on resume (first read >= warmup.FileSize), seek (jump > budget),
-	// or plain sequential progression past the warmup zone (no seek ever happens during linear
-	// playback from offset 0 - without this case, h.state stayed stuck in stateWarmup for the
-	// entire rest of playback, paying GetAvailableRange's uncached filepath.Join/Clean cost on
-	// every single read instead of the cheap steady-state path; found via CPU profiling a 4K HDR
-	// stream where this uncached path work reached ~29% of total CPU).
-	// Checked after SSD path above so initial reads within warmup zone are still served.
-	if h.state.Load() == stateWarmup {
-		isSeek := false
-		naturalProgression := false
-		if prevOff == -1 {
-			if off >= warmup.FileSize {
-				isSeek = true
-			}
-		} else if off != 0 {
-			budget := int64(gc().ReadAheadBudget)
-			if off > prevOff+budget || prevOff > off+budget {
-				isSeek = true
-			} else if off >= warmup.FileSize {
-				naturalProgression = true
-			}
-		}
-		if isSeek || naturalProgression {
-			h.state.Store(stateStreaming)
-			if naturalProgression {
-				logger.Printf("[Warmup] Sequential read past warmup zone (off=%dMB): %s→%s.", off/(1024*1024), stateName(stateWarmup), stateName(stateStreaming))
-			} else {
-				logger.Printf("[Warmup] Seek/Resume detected (off=%dMB): %s→%s.", off/(1024*1024), stateName(stateWarmup), stateName(stateStreaming))
-			}
-
-			// WarmLanding on new handle: pre-fetch chunk at resume position while pump catches
-			// up. Fires only for new handles (prevOff==-1) since V286b covers existing handles.
-			if prevOff == -1 && h.hash != "" {
-				warmChunk := raCache.ChunkSize(h.path)
-				warmStart := (off / warmChunk) * warmChunk
-				// Unified with predictive-prefetch key format to avoid double-fetching the same chunk.
-				warmKey := fmt.Sprintf("%s:%d", h.path, warmStart)
-				if _, loaded := inFlightPrefetches.LoadOrStore(warmKey, true); !loaded {
-					// Non-blocking slot check before spawning: under a saturated semaphore (e.g.
-					// a Plex scan burst touching hundreds of files), spawning first and waiting
-					// inside the goroutine meant a goroutine was created only to sit blocked for
-					// up to 300ms doing nothing. A `default` check costs microseconds and avoids
-					// the spawn entirely when there's no room, without blocking this Read() call.
-					select {
-					case masterDataSemaphore <- struct{}{}:
-						goOff, goKey, goHash, goFileID, goSize := warmStart, warmKey, h.hash, h.fileID, h.size
-						safeGo(func() {
-							defer inFlightPrefetches.Delete(goKey)
-							defer func() { <-masterDataSemaphore }()
-							fetchEnd := goOff + warmChunk - 1
-							if fetchEnd >= goSize {
-								fetchEnd = goSize - 1
-							}
-							if fetchEnd <= goOff {
-								return
-							}
-							bufPtr := readBufferPool.Get().(*[]byte)
-							defer readBufferPool.Put(bufPtr)
-							limit := int64(len(*bufPtr))
-							if fetchEnd-goOff+1 < limit {
-								limit = fetchEnd - goOff + 1
-							}
-							n, err := nativeBridge.FetchBlock(goHash, goFileID, goOff, (*bufPtr)[:limit])
-							if err == nil && n > 0 {
-								raCache.Put(h.path, goOff, goOff+int64(n)-1, (*bufPtr)[:n])
-								logger.Printf("[WarmLanding] Pre-fetched chunk at %dMB for new handle", goOff/(1024*1024))
-							}
-						})
-					default:
-						inFlightPrefetches.Delete(warmKey)
-					}
-				}
-			}
-		}
-	}
-
-	// Detect pre-confirmation tail probe (5% of file, 64MB–2GB) to suppress pump interrupt.
-	dynamicThreshold := tailProbeZoneSize(h.size)
-
-	// Transition WARMUP→TAIL_PROBE on first tail region read during discovery phase.
-	if h.state.Load() == stateWarmup && h.hash != "" && h.size > dynamicThreshold && off >= h.size-dynamicThreshold {
-		isUnconfirmed := true
-		if val, ok := playbackRegistry.Load(h.path); ok {
-			ps := val.(*PlaybackState)
-			ps.mu.RLock()
-			isUnconfirmed = ps.ConfirmedAt.IsZero()
-			ps.mu.RUnlock()
-		}
-		if isUnconfirmed {
-			h.state.Store(stateTailProbe)
-		}
-	}
-	isTailProbe := h.state.Load() == stateTailProbe
-
-	// Interrupt pump on genuine seeks; skip for SSD tail reads (pump must stay alive).
-	// V286b: interruptPending prevents cascade — when multiple handles share a pump,
-	// only the first to detect the seek fires Interrupt(); others skip until the pump
-	// restarts and resets the flag (preventing the thrash loop seen in the logs).
-	budget := int64(gc().ReadAheadBudget)
-	// The persisted resume anchor is a guess; the player's first read is the truth. When the
-	// first read lands away from the seeded anchor — typically the player starting from the
-	// beginning, which shouldInterruptForSeek ignores (off == 0) — re-anchor the pump NOW. The
-	// pump-loop re-anchor only runs between chunks, and a pump blocked on a slow piece at the
-	// anchor left the head unfetched until the player's read failed with EIO (Yojimbo,
-	// 2026-12-05: anchor 6445MB, player at 0). A head start also clears the persisted anchor.
-	anchorMiss := false
-	if h.anchorSeeded.Swap(false) {
-		anchorMiss = anchorSeedMismatch(prevOff, off, budget)
-		if anchorMiss && off < 2*1024*1024 {
-			clearPersistedResumeAnchor(h.path, prevOff)
-		}
-	}
-	if h.nativeReader != nil && !isTailProbe && (anchorMiss || shouldInterruptForSeek(prevOff, off, budget)) {
-		// Promote to primary on a genuine seek once playback is confirmed/inferred - mirrors the
-		// refCount 0->1 "primary reconnect" promotion at attach time (main.go:1030): a secondary
-		// (attached) handle doing a real seek during confirmed playback IS the player, and needs
-		// isPrimaryHandle so the pump loop's playerOff sync and Release's ps.playerOff
-		// persistence (see nativePump) pick it up instead of only the original primary handle,
-		// which may be an idle stale probe by now.
-		if !h.isPrimaryHandle {
-			if val, ok := playbackRegistry.Load(h.path); ok {
-				if pbs, ok := val.(*PlaybackState); ok && (pbs.GetStatus() || pbs.IsInferredPlayback()) {
-					h.isPrimaryHandle = true
-				}
-			}
-		}
-		var ps *NativePumpState
-		if val, ok := activePumps.Load(h.path); ok {
-			ps = val.(*NativePumpState)
-		}
-		if ps == nil || !ps.interruptPending.Swap(true) {
-			h.nativeReader.Interrupt()
-			torrstor.ResetShield()
-			h.state.Store(stateStreaming)
-			logger.Printf("[V286b] Interrupt pump for seek+shield reset: %dMB → %dMB (%s→%s)",
-				prevOff/(1024*1024), off/(1024*1024), stateName(stateWarmup), stateName(stateStreaming))
-
-			// Warm landing zone: pre-fetch the first chunk at the seek target while the
-			// pump sleeps its 200ms retry. Starts anacrolix piece download ~200ms earlier,
-			// reducing FetchBlock blocking time in Read() and preventing smbd D-state.
-			if h.hash != "" {
-				warmChunk := raCache.ChunkSize(h.path)
-				warmStart := (off / warmChunk) * warmChunk
-				// Unified with predictive-prefetch key format to avoid double-fetching the same chunk.
-				warmKey := fmt.Sprintf("%s:%d", h.path, warmStart)
-				if _, loaded := inFlightPrefetches.LoadOrStore(warmKey, true); !loaded {
-					// See the matching comment on the other WarmLanding site above: non-blocking
-					// slot check before spawning avoids creating a goroutine that just blocks.
-					select {
-					case masterDataSemaphore <- struct{}{}:
-						goOff, goKey, goHash, goFileID, goSize := warmStart, warmKey, h.hash, h.fileID, h.size
-						safeGo(func() {
-							defer inFlightPrefetches.Delete(goKey)
-							defer func() { <-masterDataSemaphore }()
-							fetchEnd := goOff + warmChunk - 1
-							if fetchEnd >= goSize {
-								fetchEnd = goSize - 1
-							}
-							if fetchEnd <= goOff {
-								return
-							}
-							bufPtr := readBufferPool.Get().(*[]byte)
-							defer readBufferPool.Put(bufPtr)
-							limit := int64(len(*bufPtr))
-							if fetchEnd-goOff+1 < limit {
-								limit = fetchEnd - goOff + 1
-							}
-							n, err := nativeBridge.FetchBlock(goHash, goFileID, goOff, (*bufPtr)[:limit])
-							if err == nil && n > 0 {
-								raCache.Put(h.path, goOff, goOff+int64(n)-1, (*bufPtr)[:n])
-								logger.Printf("[WarmLanding] Pre-fetched chunk at %dMB for seek target", goOff/(1024*1024))
-							}
-						})
-					default:
-						inFlightPrefetches.Delete(warmKey)
-					}
-				}
-			}
-		}
-	}
-
-	// Serve warmup zone from SSD (up to 80MB with boundary chunk); stateWarmup gate skips SSD on resume/seek.
-	if warmup.DiskWarmup != nil && h.hash != "" && h.state.Load() == stateWarmup {
-		warmupCoverage := warmup.DiskWarmup.GetAvailableRange(h.hash, h.fileID)
-		if off < warmupCoverage {
-			n, _ := warmup.DiskWarmup.ReadAt(h.hash, h.fileID, dest, off)
-			if n > 0 {
-				timing.UsedCache = true
-				timing.BytesRead = n
-				if off == 0 {
-					logger.Printf("[DiskWarmup] HIT %s off=0 (%dKB)", filepath.Base(h.path), n/1024)
-				}
-				atomic.StoreInt64(&h.lastOff, off)
-
-				h.mu.Lock()
-				h.lastLen = n
-				h.lastTime = now
-				h.mu.Unlock()
-				return fuse.ReadResultData(dest[:n]), 0
-			}
-		}
-	}
-
-	// Serve tail from SSD only during discovery (pre-confirmation); post-confirmation uses pump.
-	if isTailProbe && warmup.DiskWarmup != nil {
-		n, _ := warmup.DiskWarmup.ReadTail(h.hash, h.fileID, dest, off, h.size)
-		if n > 0 {
-			timing.UsedCache = true
-			timing.BytesRead = n
-			h.mu.Lock()
-			h.lastLen, h.lastTime = n, now
-			h.mu.Unlock()
-			return fuse.ReadResultData(dest[:n]), 0
-		}
-
-		// On SSD tail miss, use stateless FetchBlock to preserve head pump.
-		nFetch, err := nativeBridge.FetchBlock(h.hash, h.fileID, off, dest)
-		if err == nil && nFetch > 0 {
-			if warmup.DiskWarmup != nil {
-				warmup.DiskWarmup.WriteTail(h.hash, h.fileID, dest[:nFetch], off, h.size)
-			}
-
-			timing.UsedCache = false
-			timing.BytesRead = nFetch
-			h.mu.Lock()
-			h.lastLen, h.lastTime = nFetch, now
-			h.mu.Unlock()
-			return fuse.ReadResultData(dest[:nFetch]), 0
-		}
-	}
-	end := off + int64(len(dest)) - 1
-
-	cacheStart := time.Now()
-	if n := raCache.CopyTo(h.path, off, end, dest); n > 0 {
-		timing.CacheHitTime = time.Since(cacheStart)
-		timing.UsedCache = true
-		timing.BytesRead = n
-
-		atomic.StoreInt64(&h.lastOff, off)
-
-		// Predictive prefetch: fetch next chunk if pump is absent or near boundary.
-		chunkSize := raCache.ChunkSize(h.path)
-		nextChunkStart := (off/chunkSize + 1) * chunkSize
-
-		if (!h.hasSlot || (nextChunkStart-off < chunkSize/4)) && !raCache.Exists(h.path, nextChunkStart) {
-			prefetchKey := fmt.Sprintf("%s:%d", h.path, nextChunkStart)
-			if _, loaded := inFlightPrefetches.LoadOrStore(prefetchKey, true); !loaded {
-				goStart, goKey, goHash, goFileID := nextChunkStart, prefetchKey, h.hash, h.fileID
-				fetchEnd := goStart + chunkSize - 1
-				if fetchEnd >= h.size {
-					fetchEnd = h.size - 1
-				}
-				// Non-blocking slot check before spawning: avoids creating a goroutine that just
-				// blocks up to 500ms waiting on a saturated semaphore during a Plex scan burst
-				// (same reasoning as the WarmLanding sites above).
-				if fetchEnd <= goStart {
-					inFlightPrefetches.Delete(prefetchKey)
-				} else {
-					select {
-					case masterDataSemaphore <- struct{}{}:
-						safeGo(func() {
-							defer inFlightPrefetches.Delete(goKey)
-							defer func() { <-masterDataSemaphore }()
-
-							if goHash != "" {
-								bufPtr := readBufferPool.Get().(*[]byte)
-								defer readBufferPool.Put(bufPtr)
-
-								limit := int64(len(*bufPtr))
-								if fetchEnd-goStart+1 < limit {
-									limit = fetchEnd - goStart + 1
-								}
-
-								n, err := nativeBridge.FetchBlock(goHash, goFileID, goStart, (*bufPtr)[:limit])
-								if err == nil && n > 0 {
-									raCache.Put(h.path, goStart, goStart+int64(n)-1, (*bufPtr)[:n])
-								}
-							}
-							// HTTP Fallback REMOVED
-						})
-					default:
-						inFlightPrefetches.Delete(prefetchKey)
-					}
-				}
-			}
-		}
-
-		h.mu.Lock()
-		h.lastLen = n
-		h.lastTime = now
-		h.mu.Unlock()
-
-		return fuse.ReadResultData(dest[:n]), 0
-	}
-
-	target := int(end - off + 1)
-	isSeq := (off == h.lastOff+int64(h.lastLen)) || (h.lastOff >= 0 && abs(off-(h.lastOff+int64(h.lastLen))) <= gc().SequentialTolerance)
-	isStreaming := (len(dest) >= int(gc().StreamingThreshold)) || isSeq
-	timing.IsStreaming = isStreaming
-
-	fetchEnd := end
-	var fetchSize int64 = int64(target)
-	if isStreaming {
-		raSize := int64(gc().ReadAheadBase)
-
-		if isFirstBlock {
-			raSize = int64(gc().ReadAheadInitial)
-		}
-
-		fetchEnd = off + raSize - 1
-		if fetchEnd >= h.size {
-			fetchEnd = h.size - 1
-		}
-		fetchSize = fetchEnd - off + 1
-	}
-	h.mu.Lock()
-	h.lastLen, h.lastTime = len(dest), now
-	h.mu.Unlock()
-	atomic.StoreInt64(&h.lastOff, off)
-
-	if !h.hasSlot {
-		pumpCreationMu.Lock()
-
-		// Attach to existing pump if one is already running for this path.
-		if val, ok := activePumps.Load(h.path); ok {
-			ps := val.(*NativePumpState)
-			atomic.AddInt32(&ps.refCount, 1) // Increment reference count
-			h.mu.Lock()
-			h.hasSlot = true
-			h.isWatching = true
-			h.nativeReader = ps.reader
-			h.pumpCancel = ps.cancel
-			h.mu.Unlock()
-			globalOpenTracker.Inc(h.hash, h.path)
-			logger.Printf("[V258] Handle ATTACHED to existing active pump (Refs: %d): %s", atomic.LoadInt32(&ps.refCount), filepath.Base(h.path))
-		}
-		// Unlock early if attached or not needed
-		if h.hasSlot {
-			pumpCreationMu.Unlock()
-		} else {
-			// On-the-fly pump upgrade for confirmed playback with available slot.
-			if isStreaming && h.hash != "" {
-				if val, ok := playbackRegistry.Load(h.path); ok {
-					if ps, ok := val.(*PlaybackState); ok && (ps.GetStatus() || ps.IsInferredPlayback()) {
-						select {
-						case masterDataSemaphore <- struct{}{}:
-							h.hasSlot = true
-							h.nativeReader = nativeBridge.NewStreamReader(h.hash, h.fileID, h.size)
-							pumpCtx, pumpCancel := context.WithCancel(context.Background())
-							h.pumpCancel = pumpCancel
-
-							sharedState := &NativePumpState{
-								cancel:   pumpCancel,
-								reader:   h.nativeReader,
-								path:     h.path,
-								refCount: 1,
-							}
-							activePumps.Store(h.path, sharedState)
-							globalOpenTracker.Inc(h.hash, h.path)
-
-							logger.Printf("[Pump] Upgraded on-the-fly for confirmed playback: %s", filepath.Base(h.path))
-
-							hHash := metainfo.NewHashFromHex(h.hash)
-							if t := web.BTS.GetTorrent(hHash); t != nil {
-								t.SetAggressiveMode(true, GetEffectiveConcurrencyLimit())
-								logger.Printf("[Pump] Aggressive mode enabled on-the-fly for: %s", h.hash[:8])
-							}
-
-							upgradedState := sharedState
-							safeGo(func() {
-								h.nativePump(pumpCtx, off, upgradedState)
-							})
-						default:
-							// Reserve full, stay in burst mode for now
-						}
-					}
-				}
-			}
-			pumpCreationMu.Unlock() // Final unlock
-		}
-
-		// If still no slot (scan or reserve full), acquire a temporary slot for this read
-		if !h.hasSlot {
-			select {
-			case masterDataSemaphore <- struct{}{}:
-				defer func() { <-masterDataSemaphore }()
-			case <-fuseCtx.Done():
-				return nil, syscall.EINTR
-			case <-time.After(30 * time.Second):
-				logger.Printf("[MasterSemaphore] Timeout waiting for slot: %s", filepath.Base(h.path))
-				return nil, syscall.ETIMEDOUT
-			}
-		}
-	}
-
-	// Rate limiting for non-streaming (metadata) requests only; streaming bypasses to preserve playback priority.
-	if !isStreaming {
-		rateLimitCtx, rateLimitCancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer rateLimitCancel()
-		if err := globalRateLimiter.Acquire(rateLimitCtx); err != nil {
-			logger.Printf("Rate limit timeout: %v", err)
-			return nil, vfs.ToErrno(err)
-		}
-	}
-
-	if n := raCache.CopyTo(h.path, off, end, dest); n > 0 {
-		atomic.StoreInt64(&h.lastOff, off)
-		h.mu.Lock()
-		h.lastLen = n
-		h.lastTime = now
-		h.mu.Unlock()
-		return fuse.ReadResultData(dest[:n]), 0
-	}
-
-	// FALLBACK: Data Fetch with V265 Retry
-	// If cache miss, use FetchBlock. Retry up to 3 times if torrent not ready (async Wake).
-	var buf []byte
-	var n int
-
-	// Dedup concurrent misses in the same chunk: leader fetches, followers wait and copy.
-	if h.hash != "" {
-		flightChunk := raCache.ChunkSize(h.path)
-		flightKey := fmt.Sprintf("%s:%d", h.path, (off/flightChunk)*flightChunk)
-		newFlight := &fetchFlight{done: make(chan struct{})}
-		if val, loaded := inFlightFetches.LoadOrStore(flightKey, newFlight); loaded {
-			fl := val.(*fetchFlight)
-			select {
-			case <-fl.done:
-			case <-fuseCtx.Done():
-				return nil, syscall.EINTR
-			}
-			if nCopy := raCache.CopyTo(h.path, off, end, dest); nCopy > 0 {
-				fetchFlightDedupCount.Add(1)
-				timing.UsedCache = true
-				timing.BytesRead = nCopy
-				atomic.StoreInt64(&h.lastOff, off)
-				h.mu.Lock()
-				h.lastLen = nCopy
-				h.lastTime = now
-				h.mu.Unlock()
-				return fuse.ReadResultData(dest[:nCopy]), 0
-			}
-			// Leader failed or missed our range — fetch directly, don't re-register.
-		} else {
-			defer func() {
-				inFlightFetches.Delete(flightKey)
-				close(newFlight.done)
-			}()
-		}
-	}
-
-	if h.hash != "" {
-		bufPtr := readBufferPool.Get().(*[]byte)
-		defer readBufferPool.Put(bufPtr)
-
-		limit := fetchSize
-		if limit > int64(len(*bufPtr)) {
-			limit = int64(len(*bufPtr))
-		}
-
-		buf = (*bufPtr)[:limit]
-
-		for attempt := 0; attempt < 3; attempt++ {
-			nFetch, err := nativeBridge.FetchBlock(h.hash, h.fileID, off, buf)
-			if err == nil && nFetch > 0 {
-				n = nFetch
-				timing.HTTPFetchTime = 0
-				goto DATA_READY
-			}
-			if attempt < 2 {
-				select {
-				case <-fuseCtx.Done():
-					return nil, syscall.EINTR
-				case <-time.After(500 * time.Millisecond):
-				}
-			}
-		}
-	}
-
-	// If everything fails, return EAGAIN as last resort
-	return nil, syscall.EAGAIN
-
-DATA_READY:
-
-	timing.BytesRead = target
-
-	if n > 0 {
-		raCache.Put(h.path, off, off+int64(n)-1, buf[:n])
-
-		if warmup.DiskWarmup != nil && h.hash != "" {
-			if off <= warmup.FileSize {
-				warmup.DiskWarmup.WriteChunk(h.hash, h.fileID, buf[:n], off)
-			} else if h.size > warmup.TailWarmupSize && off >= h.size-warmup.TailWarmupSize {
-				// Freeze tail SSD cache after playback confirmation to preserve discovery snapshot.
-				isConfirmed := false
-				if val, ok := playbackRegistry.Load(h.path); ok {
-					ps := val.(*PlaybackState)
-					ps.mu.RLock()
-					isConfirmed = !ps.ConfirmedAt.IsZero()
-					ps.mu.RUnlock()
-				}
-				if !isConfirmed {
-					warmup.DiskWarmup.WriteTail(h.hash, h.fileID, buf[:n], off, h.size)
-				}
-			}
-		}
-
-		// Update sequential detection state
-		atomic.StoreInt64(&h.lastOff, off)
-		h.mu.Lock()
-		h.lastLen = target
-		h.mu.Unlock()
-
-		globalCleanupManager.UpdateOffset(h.path, off, target)
-
-		nCopy := copy(dest, buf[:n])
-
-		// Prefetch next chunk if in last 25% of current chunk and pump is absent or lagging.
-		chunkSize := raCache.ChunkSize(h.path)
-		currentChunkIndex := off / chunkSize
-		nextChunkStart := (currentChunkIndex + 1) * chunkSize
-		distanceToNext := nextChunkStart - off
-
-		maxCached := raCache.MaxCachedOffset(h.path)
-		isLagging := maxCached < nextChunkStart
-
-		if isStreaming && (!h.hasSlot || isLagging) {
-			if distanceToNext < chunkSize/4 {
-				prefetchKey := fmt.Sprintf("%s:%d", h.path, nextChunkStart)
-				if _, loaded := inFlightPrefetches.LoadOrStore(prefetchKey, true); !loaded {
-					goStart, goSize, goKey, goHash, goFileID := nextChunkStart, chunkSize, prefetchKey, h.hash, h.fileID
-					safeGo(func() {
-						defer inFlightPrefetches.Delete(goKey)
-
-						// Check if already in cache to avoid useless work
-						if raCache.Exists(h.path, goStart) {
-							return // Already cached
-						}
-
-						ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-						defer cancel()
-						if err := globalRateLimiter.Acquire(ctx); err != nil {
-							return
-						}
-
-						fetchEnd := goStart + goSize - 1
-						if fetchEnd >= h.size {
-							fetchEnd = h.size - 1
-						}
-						if fetchEnd <= goStart {
-							return
-						}
-
-						select {
-						case masterDataSemaphore <- struct{}{}:
-							defer func() { <-masterDataSemaphore }()
-						default:
-							return // Skip if pool is saturated
-						}
-
-						// Zero-Network Native Prefetch (V227 Phase 7)
-						if goHash != "" {
-							bufPtr := readBufferPool.Get().(*[]byte)
-							defer readBufferPool.Put(bufPtr)
-
-							limit := int64(len(*bufPtr))
-							if fetchEnd-goStart+1 < limit {
-								limit = fetchEnd - goStart + 1
-							}
-
-							n, err := nativeBridge.FetchBlock(goHash, goFileID, goStart, (*bufPtr)[:limit])
-							if err == nil && n > 0 {
-								raCache.Put(h.path, goStart, goStart+int64(n)-1, (*bufPtr)[:n])
-							}
-							return
-						}
-
-						// HTTP Fallback REMOVED
-					})
-				}
-			}
-		}
-
-		return fuse.ReadResultData(dest[:nCopy]), 0
-	}
-
-	if target > len(buf) {
-		target = len(buf)
-	}
-
-	nCopy := copy(dest, buf[:target])
-	return fuse.ReadResultData(dest[:nCopy]), 0
-}
-
 func (h *MkvHandle) Release(fuseCtx context.Context) syscall.Errno {
 	// Also cover the early probe/no-slot return: released handles are not active streams.
 	defer activeHandles.Delete(h)
@@ -2345,12 +1485,6 @@ func (h *MkvHandle) Release(fuseCtx context.Context) syscall.Errno {
 
 	if val, ok := activePumps.Load(h.path); ok {
 		ps := val.(*NativePumpState)
-		// Only primary handles persist position; secondary probes have arbitrary offsets.
-		if h.isPrimaryHandle {
-			if pos := atomic.LoadInt64(&h.lastOff); pos > 0 {
-				atomic.StoreInt64(&ps.playerOff, pos)
-			}
-		}
 		// Only decrement if this handle acquired a slot; probe/header reads must not decrement.
 		if !h.hasSlot {
 			return 0
