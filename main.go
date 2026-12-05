@@ -976,16 +976,19 @@ type MkvHandle struct {
 	lastGlobalUpdate time.Time
 	playerActivity   collector.StreamActivity // guarded by mu; FUSE demand, not pump reads
 
-	nativeReader    *native.NativeReader
-	hash            string
-	magnet          string
-	fileID          int
-	mu              sync.Mutex
-	pumpCancel      context.CancelFunc
-	hasSlot         bool
-	isWatching      bool
-	hasWarmup       bool          // true if both head+tail warmup available at Open time
-	state           atomic.Uint32 // handleState: stateWarmup | stateStreaming | stateTailProbe
+	nativeReader *native.NativeReader
+	hash         string
+	magnet       string
+	fileID       int
+	mu           sync.Mutex
+	pumpCancel   context.CancelFunc
+	hasSlot      bool
+	isWatching   bool
+	hasWarmup    bool          // true if both head+tail warmup available at Open time
+	state        atomic.Uint32 // handleState: stateWarmup | stateStreaming | stateTailProbe
+	// anchorSeeded: h.lastOff was seeded from the persisted resume position (ResumeAnchor)
+	// and the player has not read yet; the first read decides whether the anchor was right.
+	anchorSeeded    atomic.Bool
 	pumpOnce        sync.Once
 	isPrimaryHandle bool // true for pump creator and primary reconnects (refCount 0→1)
 }
@@ -1138,6 +1141,7 @@ func (h *MkvHandle) startNativePump(finalHash string, fileIdx int) {
 						logger.Printf("[ResumeAnchor] Seeding pump start from persisted resume position: %.1fMB",
 							float64(lastSeekOff)/(1<<20))
 						atomic.StoreInt64(&h.lastOff, lastSeekOff)
+						h.anchorSeeded.Store(true)
 					} else if lastSeekOff >= h.size-tailProbeZoneSize(h.size) {
 						// Self-heal: a value in the tail zone (or beyond EOF) is a poisoned tail
 						// probe, never a real resume position. The guard above already refuses to
@@ -1593,6 +1597,37 @@ func shouldInterruptForSeek(prevOff, off, budget int64) bool {
 	return off > prevOff+budget || prevOff > off+budget
 }
 
+// anchorSeedMismatch reports whether the player's FIRST read on a handle whose position was
+// seeded from the persisted resume anchor (seeded = prevOff) is far enough from it that the
+// pump must be re-anchored to the player. Unlike shouldInterruptForSeek, off == 0 counts:
+// starting from the beginning is the most common way a resume anchor is wrong.
+func anchorSeedMismatch(seeded, off, budget int64) bool {
+	if seeded <= 0 {
+		return false
+	}
+	return off > seeded+budget || seeded > off+budget
+}
+
+// clearPersistedResumeAnchor zeroes the persisted LastSeekOff (memory + DB) when the player
+// started from the head instead of the stored position. LastSeekOff only ever grows at the
+// write site, so without this one deep read (a seek, a probe) would steer every later start.
+func clearPersistedResumeAnchor(path string, was int64) {
+	val, ok := playbackRegistry.Load(path)
+	if !ok {
+		return
+	}
+	pbs, ok := val.(*PlaybackState)
+	if !ok {
+		return
+	}
+	pbs.mu.Lock()
+	pbs.LastSeekOff = 0
+	pbs.mu.Unlock()
+	savePlaybackStateToDB(pbs)
+	logger.Printf("[ResumeAnchor] Player started at the head; cleared persisted resume anchor %.1fMB for %s",
+		float64(was)/(1<<20), filepath.Base(path))
+}
+
 // tailProbeZoneSize returns the adaptive tail-probe zone size for a file of the given size:
 // 5%, clamped to [64MB, 2GB]. Shared by the WARMUP->TAIL_PROBE transition, the LastSeekOff
 // write-site guard, and the ResumeAnchor seed-site guard - a single scanner probe reading MKV
@@ -1808,7 +1843,20 @@ func (h *MkvHandle) Read(fuseCtx context.Context, dest []byte, off int64) (resul
 	// only the first to detect the seek fires Interrupt(); others skip until the pump
 	// restarts and resets the flag (preventing the thrash loop seen in the logs).
 	budget := int64(gc().ReadAheadBudget)
-	if h.nativeReader != nil && !isTailProbe && shouldInterruptForSeek(prevOff, off, budget) {
+	// The persisted resume anchor is a guess; the player's first read is the truth. When the
+	// first read lands away from the seeded anchor — typically the player starting from the
+	// beginning, which shouldInterruptForSeek ignores (off == 0) — re-anchor the pump NOW. The
+	// pump-loop re-anchor only runs between chunks, and a pump blocked on a slow piece at the
+	// anchor left the head unfetched until the player's read failed with EIO (Yojimbo,
+	// 2026-12-05: anchor 6445MB, player at 0). A head start also clears the persisted anchor.
+	anchorMiss := false
+	if h.anchorSeeded.Swap(false) {
+		anchorMiss = anchorSeedMismatch(prevOff, off, budget)
+		if anchorMiss && off < 2*1024*1024 {
+			clearPersistedResumeAnchor(h.path, prevOff)
+		}
+	}
+	if h.nativeReader != nil && !isTailProbe && (anchorMiss || shouldInterruptForSeek(prevOff, off, budget)) {
 		// Promote to primary on a genuine seek once playback is confirmed/inferred - mirrors the
 		// refCount 0->1 "primary reconnect" promotion at attach time (main.go:1030): a secondary
 		// (attached) handle doing a real seek during confirmed playback IS the player, and needs
