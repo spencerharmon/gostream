@@ -71,6 +71,28 @@ func (t *Torrent) PieceStateRuns() (runs PieceStateRuns) {
 	return
 }
 
+// RangeProgress samples only pieces overlapping a demanded torrent-relative range.
+// Downloaded includes unverified chunks; verified is counted separately so a hash
+// completion is progress even when all chunks were already present. No peer scan.
+func (t *Torrent) RangeProgress(off, length int64) (downloaded, verified int64) {
+	t.cl.rLock()
+	defer t.cl.rUnlock()
+	if t.info == nil || off < 0 || length <= 0 || off >= t.length() {
+		return
+	}
+	end := min(off+length, t.length())
+	for i := int(off / t.info.PieceLength); i <= int((end-1)/t.info.PieceLength); i++ {
+		p := t.piece(i)
+		if t.pieceComplete(i) {
+			downloaded += int64(p.length())
+			verified += int64(p.length())
+		} else {
+			downloaded += int64(p.numDirtyBytes())
+		}
+	}
+	return
+}
+
 func (t *Torrent) PieceState(piece pieceIndex) (ps PieceState) {
 	t.cl.rLock()
 	ps = t.pieceState(piece)

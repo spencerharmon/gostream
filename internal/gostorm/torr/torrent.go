@@ -285,8 +285,8 @@ func (t *Torrent) SetAggressiveMode(enabled bool, masterLimit int) {
 
 func (t *Torrent) Files() []*torrent.File {
 	if t.Torrent != nil && t.Torrent.Info() != nil {
-		files := t.Torrent.Files()
-		return files
+		// File-ID sorting must not mutate anacrolix's shared torrent-order slice.
+		return append([]*torrent.File(nil), t.Torrent.Files()...)
 	}
 	return nil
 }
