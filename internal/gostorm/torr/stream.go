@@ -1,135 +1,181 @@
 package torr
 
 import (
+	// "context"
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
-	"io"
+	"log"
+	"net"
 	"net/http"
 	"sync/atomic"
 	"time"
 
+	"github.com/anacrolix/missinggo/v2/httptoo"
 	"github.com/anacrolix/torrent"
+
 	mt "gostream/internal/gostorm/mimetype"
 	sets "gostream/internal/gostorm/settings"
+	"gostream/internal/gostorm/torr/state"
+	"gostream/internal/gostorm/torr/storage/torrstor"
 )
 
+// Add atomic counter for concurrent streams
 var activeStreams int32
-
-// ctxReader preserves ServeContent's read error (which ServeContent otherwise
-// drops after writing headers) and binds cancellation to the actual piece wait.
-type ctxReader struct {
-	rangeReader
-	ctx       context.Context
-	file      *torrent.File
-	offset    atomic.Int64
-	delivered atomic.Int64
-	err       error
-}
-
-func (r *ctxReader) Read(p []byte) (int, error) {
-	n, err := r.rangeReader.ReadContext(r.ctx, p)
-	r.offset.Add(int64(n))
-	r.delivered.Add(int64(n))
-	if err != nil && !errors.Is(err, io.EOF) {
-		r.err = err
-	}
-	return n, err
-}
-func (r *ctxReader) Seek(off int64, whence int) (int64, error) {
-	n, err := r.rangeReader.Seek(off, whence)
-	if err == nil {
-		r.offset.Store(n)
-	}
-	return n, err
-}
-func (r *ctxReader) progress() (int64, int64) {
-	off := r.offset.Load()
-	d, v := r.file.Torrent().RangeProgress(r.file.Offset()+off, min(32<<10, r.file.Length()-off))
-	n := r.delivered.Load()
-	return n + d, n + v
-}
 
 type contextResponseWriter struct {
 	http.ResponseWriter
-	ctx    context.Context
-	status int
-	err    error
+	ctx context.Context
 }
 
-func (w *contextResponseWriter) WriteHeader(status int) {
-	if w.status != 0 {
-		return
+func (w *contextResponseWriter) Write(p []byte) (n int, err error) {
+	// Check context before each write
+	select {
+	case <-w.ctx.Done():
+		return 0, w.ctx.Err()
+	default:
+		return w.ResponseWriter.Write(p)
 	}
-	w.status = status
-	w.ResponseWriter.WriteHeader(status)
 }
-func (w *contextResponseWriter) Write(p []byte) (int, error) {
-	if err := context.Cause(w.ctx); err != nil {
-		return 0, err
-	}
-	if w.status == 0 {
-		w.WriteHeader(http.StatusOK)
-	}
-	n, err := w.ResponseWriter.Write(p)
-	if err != nil {
-		w.err = err
-	}
-	return n, err
+
+// ctxReader binds a context to torrstor.Reader's blocking Read, so http.ServeContent's internal
+// reads are bounded by the stream timeout instead of blocking forever on a stalled swarm (Read()
+// alone calls context.Background(), which never unblocks on a piece that never arrives).
+type ctxReader struct {
+	*torrstor.Reader
+	ctx context.Context
+}
+
+func (r *ctxReader) Read(p []byte) (int, error) {
+	return r.Reader.ReadContext(r.ctx, p)
 }
 
 func (t *Torrent) Stream(fileID int, req *http.Request, resp http.ResponseWriter) error {
-	atomic.AddInt32(&activeStreams, 1)
+	// Increment active streams counter
+	streamID := atomic.AddInt32(&activeStreams, 1)
 	defer atomic.AddInt32(&activeStreams, -1)
-	budget := NewReadBudget(req.Context(), DefaultReadPolicy())
-	defer budget.Close()
-	budget.Waiting("metadata_pending")
-	file, err := t.ReadFile(budget.Context, fileID)
-	if err != nil {
-		status := http.StatusNotFound
-		if ReadCause(err) == "deadline" || ReadCause(err) == "no_progress" || ReadCause(err) == "metadata_pending" {
-			status = http.StatusGatewayTimeout
-		}
-		http.Error(resp, ReadCause(err), status)
-		return err
+	// Stream disconnect timeout (same as torrent)
+	streamTimeout := sets.BTsets.TorrentDisconnectTimeout
+	// V800: In STRICT mode (non-responsive), pieces must complete SHA-1 verification before serving.
+	// This takes longer than responsive (per-chunk) mode, so the fixed 15-30s absolute timeout
+	// expires mid-piece on slow swarms, killing the stream and forcing reconnect thrashing.
+	// Doubling the timeout for STRICT mode gives pieces enough time to complete without affecting
+	// TorrentDisconnectTimeout's use elsewhere (torrent expiry, idle detection, AI Tuner).
+	if !torrstor.IsResponsive() {
+		streamTimeout *= 2
 	}
+
+	if !t.GotInfo() {
+		http.NotFound(resp, req)
+		return errors.New("torrent doesn't have info yet")
+	}
+	// Get file information
+	st := t.Status()
+	var stFile *state.TorrentFileStat
+	for _, fileStat := range st.FileStats {
+		if fileStat == nil {
+			continue
+		}
+		if fileStat.Id == fileID {
+			stFile = fileStat
+			break
+		}
+	}
+	if stFile == nil {
+		return fmt.Errorf("file with id %v not found", fileID)
+	}
+	// Find the actual torrent file
+	files := t.Files()
+	var file *torrent.File
+	for _, tfile := range files {
+		if tfile.Path() == stFile.Path {
+			file = tfile
+			break
+		}
+	}
+	if file == nil {
+		return fmt.Errorf("file with id %v not found", fileID)
+	}
+	// Check file size limit
 	if int64(sets.MaxSize) > 0 && file.Length() > int64(sets.MaxSize) {
-		err = &ReadError{Cause: "forbidden", Err: fmt.Errorf("file exceeds maximum size")}
+		err := fmt.Errorf("file size exceeded max allowed %d bytes", sets.MaxSize)
+		log.Printf("File %s size (%d) exceeded max allowed %d bytes", file.DisplayPath(), file.Length(), sets.MaxSize)
 		http.Error(resp, err.Error(), http.StatusForbidden)
 		return err
 	}
-	reader, closeReader := t.rangeReader(file, false)
-	defer closeReader()
-	bound := &ctxReader{rangeReader: reader, ctx: budget.Context, file: file}
-	budget.Track(bound.progress)
-	// Avoid ServeContent sniffing the head before it seeks to a demanded middle.
-	resp.Header().Set("Content-Type", "application/octet-stream")
-	if mime, err := mt.MimeTypeByPath(file.Path()); err == nil && mime.IsMedia() {
-		resp.Header().Set("Content-Type", mime.String())
+	// Create reader with context for timeout
+	reader := t.NewReader(file)
+	if reader == nil {
+		return errors.New("cannot create torrent reader")
 	}
-	resp.Header().Set("ETag", fmt.Sprintf("%q", t.Hash().HexString()+"/"+file.Path()))
-	resp.Header().Set("Accept-Ranges", "bytes")
-	resp.Header().Set("transferMode.dlna.org", "Streaming")
-	if req.Header.Get("getContentFeatures.dlna.org") != "" {
-		resp.Header().Set("contentFeatures.dlna.org", "DLNA.ORG_OP=11;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000")
+
+	// Ensure reader is always closed
+	defer t.CloseReader(reader)
+
+	// V303: Use thread-safe AdaptiveShield check
+	if torrstor.IsResponsive() {
+		reader.SetResponsive()
 	}
-	wrapped := &contextResponseWriter{ResponseWriter: resp, ctx: budget.Context}
-	http.ServeContent(wrapped, req.WithContext(budget.Context), file.Path(), time.Unix(t.Timestamp, 0), bound)
-	if cause := budget.ErrCause(); cause != nil {
-		return cause
-	}
-	if wrapped.err != nil {
-		return wrapped.err
-	}
-	if bound.err != nil {
-		return bound.err
-	}
-	if wrapped.status >= 400 {
-		cause := "http_error"
-		if wrapped.status == http.StatusRequestedRangeNotSatisfiable {
-			cause = "invalid_range"
+	// Log connection
+	host, port, clerr := net.SplitHostPort(req.RemoteAddr)
+
+	if sets.BTsets.EnableDebug {
+		if clerr != nil {
+			log.Printf("[Stream:%d] Connect client (Active streams: %d)", streamID, atomic.LoadInt32(&activeStreams))
+		} else {
+			log.Printf("[Stream:%d] Connect client %s:%s (Active streams: %d)",
+				streamID, host, port, atomic.LoadInt32(&activeStreams))
 		}
-		return &ReadError{Cause: cause, Err: fmt.Errorf("HTTP %d", wrapped.status)}
+	}
+
+	// Set response headers
+	resp.Header().Set("Connection", "close")
+	// Add timeout header if configured
+	if streamTimeout > 0 {
+		resp.Header().Set("X-Stream-Timeout", fmt.Sprintf("%d", streamTimeout))
+	}
+	// Add ETag
+	etag := hex.EncodeToString([]byte(fmt.Sprintf("%s/%s", t.Hash().HexString(), file.Path())))
+	resp.Header().Set("ETag", httptoo.EncodeQuotedString(etag))
+	// DLNA headers
+	resp.Header().Set("transferMode.dlna.org", "Streaming")
+	// add MimeType
+	mime, err := mt.MimeTypeByPath(file.Path())
+	if err == nil && mime.IsMedia() {
+		resp.Header().Set("content-type", mime.String())
+	}
+	// DLNA Seek (hardcoded to drop anacrolix/dms dependency)
+	if req.Header.Get("getContentFeatures.dlna.org") != "" {
+		resp.Header().Set("contentFeatures.dlna.org",
+			"DLNA.ORG_OP=11;DLNA.ORG_CI=0;DLNA.ORG_FLAGS=01700000000000000000000000000000")
+	}
+	// Add support for range requests
+	if req.Header.Get("Range") != "" {
+		resp.Header().Set("Accept-Ranges", "bytes")
+	}
+	// Create a context with timeout if configured
+	ctx := req.Context()
+	if streamTimeout > 0 {
+		var cancel context.CancelFunc
+		ctx, cancel = context.WithTimeout(ctx, time.Duration(streamTimeout)*time.Second)
+		defer cancel()
+	}
+	// Update request with new context
+	req = req.WithContext(ctx)
+	// Handle client disconnections better
+	wrappedResp := &contextResponseWriter{
+		ResponseWriter: resp,
+		ctx:            ctx,
+	}
+	http.ServeContent(wrappedResp, req, file.Path(), time.Unix(t.Timestamp, 0), &ctxReader{Reader: reader, ctx: ctx})
+
+	if sets.BTsets.EnableDebug {
+		if clerr != nil {
+			log.Printf("[Stream:%d] Disconnect client", streamID)
+		} else {
+			log.Printf("[Stream:%d] Disconnect client %s:%s", streamID, host, port)
+		}
 	}
 	return nil
 }

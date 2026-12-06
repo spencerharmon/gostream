@@ -7,7 +7,6 @@ import (
 	"strings"
 	"time"
 
-	"gostream/internal/gostorm/torr"
 	"gostream/internal/gostorm/torr/state"
 	"gostream/internal/monitor/collector"
 )
@@ -30,8 +29,7 @@ func (f PlayerStatsFunc) PlayerStats(hash string) (state.PlayerTorrentStats, col
 }
 
 type playerStatsResponse struct {
-	Hash            string                `json:"hash"`
-	LastReadOutcome *torr.ReadObservation `json:"last_read_outcome"`
+	Hash string `json:"hash"`
 	state.PlayerTorrentStats
 	ReadOffset           *int64     `json:"read_offset"`
 	BufferedAheadBytes   *int64     `json:"buffered_ahead_bytes"`
@@ -90,10 +88,7 @@ func (h *LibraryHandler) statsHandler(source PlayerStatsSource, now func() time.
 		}
 		torrent, stream, found := source.PlayerStats(hash)
 		if !found {
-			writeJSON(w, http.StatusNotFound, struct {
-				Error           string                `json:"error"`
-				LastReadOutcome *torr.ReadObservation `json:"last_read_outcome"`
-			}{"torrent_not_found", torr.LastRead(hash)})
+			writeJSONError(w, http.StatusNotFound, "torrent_not_found")
 			return
 		}
 		observedAt := now()
@@ -104,8 +99,7 @@ func (h *LibraryHandler) statsHandler(source PlayerStatsSource, now func() time.
 		}
 		resp := playerStatsResponse{
 			Hash: hash, PlayerTorrentStats: torrent,
-			LastReadOutcome: torr.LastRead(hash),
-			ReadOffset:      stream.ReadOffset, BufferedAheadBytes: stream.BufferedAheadBytes,
+			ReadOffset: stream.ReadOffset, BufferedAheadBytes: stream.BufferedAheadBytes,
 			StreamState: playerStreamState(stream, observedAt), LastReadAt: stream.LastReadAt,
 			StreamSampledAt: stream.SampledAt,
 		}

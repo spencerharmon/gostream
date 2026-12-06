@@ -124,7 +124,6 @@ func (t *Torrent) Preload(ctx context.Context, index int, size int64) {
 	}
 	defer readerStart.Close()
 
-	readerStart.SetBackground()
 	readerStart.SetResponsive()
 	readerStart.SetReadahead(0)
 	readerStartEnd := size - startend
@@ -167,7 +166,6 @@ func (t *Torrent) Preload(ctx context.Context, index int, size int64) {
 			}
 			defer readerEnd.Close() // Ensure reader is always closed
 
-			readerEnd.SetBackground()
 			readerEnd.SetResponsive()
 			readerEnd.SetReadahead(0)
 

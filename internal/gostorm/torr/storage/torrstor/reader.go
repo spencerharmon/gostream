@@ -161,10 +161,12 @@ func (r *Reader) Close() {
 
 	r.readerOff()
 
-	// Closing a range must synchronously release the actual torrent reader.
-	// Cache.CloseReader coalesces eviction on the existing worker; do not spawn
-	// one getRemPieces goroutine per read (it mutates shared eviction scratch).
-	r.Reader.Close()
+	if len(r.file.Torrent().Files()) > 0 {
+		r.Reader.Close()
+	}
+	safeGo(func() {
+		r.cache.getRemPieces()
+	})
 }
 
 func (r *Reader) getPiecesRange() Range {

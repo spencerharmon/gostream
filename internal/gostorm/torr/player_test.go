@@ -75,8 +75,5 @@ func TestPlayerStatsLiveEngine(t *testing.T) {
 		if _, ok := PlayerStats(invalid); ok {
 			t.Fatal("invalid hash found")
 		}
-		if LoadedTorrent(invalid) != nil {
-			t.Fatal("invalid read lookup found a torrent")
-		}
 	}
 }

@@ -1635,11 +1635,8 @@ func (t *Torrent) AvailableRange(off, max int64, responsive bool) (avail int64) 
 		}
 
 		pieceIdx := pieceIndex(req.Index)
-		// requestOffset includes the chunk's Begin, not just the piece start.
-		// Using it here overstates verified coverage for unaligned file/range
-		// offsets and lets readAt spill into the next, unverified piece.
-		pieceOffset := int64(pieceIdx) * t.info.PieceLength
-		pieceLen := int64(t.pieceLength(pieceIdx))
+		pieceOffset := t.requestOffset(req)
+		pieceLen := t.info.PieceLength
 
 		// If piece is complete, we can serve the rest of it (or up to max)
 		if t.pieceComplete(pieceIdx) {
@@ -2083,17 +2080,13 @@ func (t *Torrent) maybeCompleteMetadata() error {
 }
 
 func (t *Torrent) readerPiecePriorities() (now, readahead bitmap.Bitmap) {
-	for r := range t.readers {
-		begin, end := r.pieces.begin, r.pieces.end
+	t.forReaderOffsetPieces(func(begin, end pieceIndex) bool {
 		if end > begin {
-			if r.background {
-				readahead.Add(bitmap.BitIndex(begin))
-			} else {
-				now.Add(bitmap.BitIndex(begin))
-			}
+			now.Add(bitmap.BitIndex(begin))
 			readahead.AddRange(bitmap.BitRange(begin)+1, bitmap.BitRange(end))
 		}
-	}
+		return true
+	})
 	return
 }
 
