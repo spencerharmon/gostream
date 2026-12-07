@@ -2453,7 +2453,12 @@ func (t *Torrent) consumeDhtAnnouncePeers(pvs <-chan dht.PeersValues) {
 // Announce using the provided DHT server. Peers are consumed automatically. done is closed when the
 // announce ends. stop will force the announce to end.
 func (t *Torrent) AnnounceToDht(s DhtServer) (done <-chan struct{}, stop func(), err error) {
-	ps, err := s.Announce(t.infoHash, t.cl.incomingPeerPort(), true)
+	// gostream: announce the listen port explicitly (implied_port=0). With implied_port=1 DHT
+	// nodes record the UDP source port they observe; behind the k3s pod SNAT that port is
+	// randomised (STUN, 2026-12: local 40001 -> public 55496), so every announce published a
+	// port the router does not forward and DHT-discovered peers could never connect. The
+	// router preserves ports and forwards the listen port, so the explicit port is reachable.
+	ps, err := s.Announce(t.infoHash, t.cl.incomingPeerPort(), false)
 	if err != nil {
 		return
 	}
