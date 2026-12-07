@@ -24,6 +24,8 @@ func SetupRoute(route gin.IRouter) {
 
 	authorized.POST("/cache", cache)
 
+	authorized.GET("/debug/client", clientDebug)
+
 	route.HEAD("/stream", stream)
 	route.GET("/stream", stream)
 
