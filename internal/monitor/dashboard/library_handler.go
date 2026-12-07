@@ -29,6 +29,7 @@ type GoStormClient interface {
 	GetTorrentFiles(ctx context.Context, hash string, maxWaitSec int) ([]library.FileStat, error)
 	RemoveTorrent(ctx context.Context, hash string) error
 	ProbeAudio(ctx context.Context, hash string, fileID int, maxWaitSec int) ([]library.AudioTrack, error)
+	ProbeStreams(ctx context.Context, hash string, fileID int, maxWaitSec int) ([]library.AudioTrack, []library.SubtitleTrack, error)
 	BaseURL() string
 }
 
@@ -98,10 +99,14 @@ type addRequest struct {
 	MinQuality string `json:"min_quality"` // TODO(follow-up): honor quality floor
 
 	RequiredAudioLanguages []string `json:"required_audio_languages"`
-	PreferredAudioLanguage string   `json:"preferred_audio_language"`
-	ValidationSessionID    string   `json:"validation_session_id"`
-	SelectedFileID         *int     `json:"selected_file_id"`
-	SelectedFilePath       string   `json:"selected_file_path"`
+	// OriginalLanguage (ISO 639-1/2, from TMDB) selects the original-language policy: the
+	// original audio must be present and, for non-English originals, English subtitles or an
+	// English audio track too. Takes precedence over RequiredAudioLanguages when set.
+	OriginalLanguage       string `json:"original_language"`
+	PreferredAudioLanguage string `json:"preferred_audio_language"`
+	ValidationSessionID    string `json:"validation_session_id"`
+	SelectedFileID         *int   `json:"selected_file_id"`
+	SelectedFilePath       string `json:"selected_file_path"`
 }
 
 type addResponse struct {
@@ -126,16 +131,19 @@ type validationTimings struct {
 }
 
 type validateResponse struct {
-	Status                   string                `json:"status"`
-	Reason                   *string               `json:"reason"`
-	Hash                     string                `json:"hash"`
-	SelectedFile             *selectedFileResponse `json:"selected_file,omitempty"`
-	AudioTracks              []library.AudioTrack  `json:"audio_tracks,omitempty"`
-	SelectedAudioIndex       *int                  `json:"selected_audio_index,omitempty"`
-	SelectedAudioLanguage    string                `json:"selected_audio_language,omitempty"`
-	ValidationSessionID      string                `json:"validation_session_id"`
-	ValidationLeaseExpiresAt *time.Time            `json:"validation_lease_expires_at,omitempty"`
-	TimingsMS                validationTimings     `json:"timings_ms"`
+	Status                   string                  `json:"status"`
+	Reason                   *string                 `json:"reason"`
+	Hash                     string                  `json:"hash"`
+	SelectedFile             *selectedFileResponse   `json:"selected_file,omitempty"`
+	AudioTracks              []library.AudioTrack    `json:"audio_tracks,omitempty"`
+	SelectedAudioIndex       *int                    `json:"selected_audio_index,omitempty"`
+	SelectedAudioLanguage    string                  `json:"selected_audio_language,omitempty"`
+	SubtitleTracks           []library.SubtitleTrack `json:"subtitle_tracks,omitempty"`
+	SelectedSubtitleIndex    *int                    `json:"selected_subtitle_index,omitempty"`
+	SelectedSubtitleLanguage string                  `json:"selected_subtitle_language,omitempty"`
+	ValidationSessionID      string                  `json:"validation_session_id"`
+	ValidationLeaseExpiresAt *time.Time              `json:"validation_lease_expires_at,omitempty"`
+	TimingsMS                validationTimings       `json:"timings_ms"`
 }
 
 type releaseRequest struct {
@@ -440,6 +448,17 @@ func (h *LibraryHandler) Validate(w http.ResponseWriter, r *http.Request) {
 	if sessionID != "" {
 		resp.ValidationLeaseExpiresAt = &expires
 	}
+	if result.subs != nil {
+		resp.SubtitleTracks = result.subs
+	}
+	if result.subtitle != nil {
+		subIdx := result.subtitle.StreamIndex
+		resp.SelectedSubtitleIndex = &subIdx
+		resp.SelectedSubtitleLanguage = result.subtitle.Language
+	}
+	if strings.TrimSpace(req.OriginalLanguage) != "" {
+		resp.SelectedAudioLanguage = library.CanonicalLanguage(result.selected.Language)
+	}
 	writeJSON(w, http.StatusOK, resp)
 }
 
@@ -475,6 +494,8 @@ type selectionProbeResult struct {
 	file     library.FileStat
 	tracks   []library.AudioTrack
 	selected library.AudioTrack
+	subs     []library.SubtitleTrack
+	subtitle *library.SubtitleTrack
 }
 
 func validationFailure(status, reason, hash, sessionID string, timings validationTimings, started time.Time) validateResponse {
@@ -488,6 +509,20 @@ func (h *LibraryHandler) selectAndProbe(ctx context.Context, req *addRequest, ha
 	timings.FileSelect = time.Since(selectStarted).Milliseconds()
 	if reason != "" {
 		return selectionProbeResult{}, reason, false
+	}
+
+	if strings.TrimSpace(req.OriginalLanguage) != "" {
+		probeStarted := time.Now()
+		audio, subs, err := h.gostorm.ProbeStreams(ctx, hash, bestFile.ID, h.cfg.TimeoutSec)
+		timings.AudioProbe = time.Since(probeStarted).Milliseconds()
+		if err != nil {
+			return selectionProbeResult{}, "audio_probe_failed", true
+		}
+		selected, subtitle, reason := library.SelectOriginalLanguageTracks(audio, subs, req.OriginalLanguage)
+		if reason != "" {
+			return selectionProbeResult{}, reason, false
+		}
+		return selectionProbeResult{file: bestFile, tracks: audio, selected: selected, subs: subs, subtitle: subtitle}, "", false
 	}
 
 	if len(req.RequiredAudioLanguages) == 0 && req.PreferredAudioLanguage == "" {

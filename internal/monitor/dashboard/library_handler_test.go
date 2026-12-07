@@ -17,16 +17,17 @@ import (
 )
 
 type fakeGoStorm struct {
-	files       []library.FileStat
-	audioTracks []library.AudioTrack
-	removedHash string
-	addedMagnet string
-	addedTitle  string
-	addCalls    int
-	getCalls    int
-	addErr      error
-	filesErr    error
-	probeErr    error
+	files          []library.FileStat
+	audioTracks    []library.AudioTrack
+	subtitleTracks []library.SubtitleTrack
+	removedHash    string
+	addedMagnet    string
+	addedTitle     string
+	addCalls       int
+	getCalls       int
+	addErr         error
+	filesErr       error
+	probeErr       error
 }
 
 func (f *fakeGoStorm) AddTorrent(ctx context.Context, magnet, title string) (string, error) {
@@ -57,6 +58,13 @@ func (f *fakeGoStorm) ProbeAudio(ctx context.Context, hash string, fileID int, m
 		return nil, f.probeErr
 	}
 	return f.audioTracks, nil
+}
+
+func (f *fakeGoStorm) ProbeStreams(ctx context.Context, hash string, fileID int, maxWaitSec int) ([]library.AudioTrack, []library.SubtitleTrack, error) {
+	if f.probeErr != nil {
+		return nil, nil, f.probeErr
+	}
+	return f.audioTracks, f.subtitleTracks, nil
 }
 
 func (f *fakeGoStorm) BaseURL() string { return "http://gostorm.local" }
@@ -654,5 +662,47 @@ func TestLibraryAddEpisode_NoTargetMatchReturns422AndRemovesUnreferencedTorrent(
 	}
 	if gs.removedHash == "" {
 		t.Fatalf("expected unreferenced torrent cleanup")
+	}
+}
+
+// Original-language policy (operator 2026-12-07): original audio required; non-English originals
+// also need English subtitles or an English audio track; the response names the tracks to play.
+func TestLibraryValidate_OriginalLanguagePolicy(t *testing.T) {
+	gb := int64(1024 * 1024 * 1024)
+	magnet := "magnet:?xt=urn:btih:abcdef0123456789abcdef0123456789abcdef01"
+	run := func(audio []library.AudioTrack, subs []library.SubtitleTrack, orig string) validateResponse {
+		gs := &fakeGoStorm{
+			files:          []library.FileStat{{ID: 12, Path: "Avatar.S02E01.mkv", Length: 5 * gb}},
+			audioTracks:    audio,
+			subtitleTracks: subs,
+		}
+		h := NewLibraryHandler(LibraryConfig{PhysicalSourcePath: t.TempDir(), FuseMountPath: t.TempDir(), TimeoutSec: 1}, gs)
+		req := baseEpisodeRequest(magnet)
+		req["original_language"] = orig
+		delete(req, "required_audio_languages")
+		rr := postValidate(t, h, req)
+		var resp validateResponse
+		if err := json.Unmarshal(rr.Body.Bytes(), &resp); err != nil {
+			t.Fatal(err)
+		}
+		return resp
+	}
+
+	ok := run([]library.AudioTrack{{StreamIndex: 1, Language: "jpn"}}, []library.SubtitleTrack{{StreamIndex: 3, Language: "eng"}}, "ja")
+	if ok.Status != "valid" || ok.SelectedAudioIndex == nil || *ok.SelectedAudioIndex != 1 ||
+		ok.SelectedSubtitleIndex == nil || *ok.SelectedSubtitleIndex != 3 || ok.SelectedAudioLanguage != "jpn" {
+		t.Fatalf("japanese original with english subs: %+v", ok)
+	}
+	dub := run([]library.AudioTrack{{StreamIndex: 1, Language: "eng"}}, nil, "ja")
+	if dub.Status != "invalid" || dub.Reason == nil || *dub.Reason != library.ReasonNoOriginalAudio {
+		t.Fatalf("english dub only: %+v", dub)
+	}
+	noEng := run([]library.AudioTrack{{StreamIndex: 1, Language: "jpn"}}, []library.SubtitleTrack{{StreamIndex: 2, Language: "rus"}}, "ja")
+	if noEng.Status != "invalid" || noEng.Reason == nil || *noEng.Reason != library.ReasonNoEnglishSubtitleOrDub {
+		t.Fatalf("japanese without english subs or dub: %+v", noEng)
+	}
+	eng := run([]library.AudioTrack{{StreamIndex: 1, Language: "eng"}}, nil, "en")
+	if eng.Status != "valid" || eng.SelectedSubtitleIndex != nil {
+		t.Fatalf("english original: %+v", eng)
 	}
 }

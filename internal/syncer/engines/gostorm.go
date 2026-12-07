@@ -197,6 +197,53 @@ func (c *GoStormClient) ProbeAudio(ctx context.Context, hash string, fileID int,
 	return tracks, nil
 }
 
+// ProbeStreams runs one ffprobe against the gostream file stream and returns its audio and
+// subtitle streams (container stream indexes, which Jellyfin uses as MediaStream.Index).
+func (c *GoStormClient) ProbeStreams(ctx context.Context, hash string, fileID int, maxWaitSec int) ([]library.AudioTrack, []library.SubtitleTrack, error) {
+	if maxWaitSec <= 0 {
+		maxWaitSec = 45
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, time.Duration(maxWaitSec)*time.Second)
+	defer cancel()
+	streamURL := fmt.Sprintf("%s/stream?link=%s&index=%d&play", c.baseURL, url.QueryEscape(hash), fileID)
+	cmd := exec.CommandContext(probeCtx, "ffprobe", "-v", "error", "-show_entries",
+		"stream=index,codec_type,codec_name,channels:stream_tags=language,title:stream_disposition=default,forced",
+		"-of", "json", streamURL)
+	out, err := cmd.Output()
+	if err != nil {
+		return nil, nil, err
+	}
+	var raw struct {
+		Streams []struct {
+			Index       int               `json:"index"`
+			CodecType   string            `json:"codec_type"`
+			CodecName   string            `json:"codec_name"`
+			Channels    int               `json:"channels"`
+			Tags        map[string]string `json:"tags"`
+			Disposition struct {
+				Default int `json:"default"`
+				Forced  int `json:"forced"`
+			} `json:"disposition"`
+		} `json:"streams"`
+	}
+	if err := json.Unmarshal(out, &raw); err != nil {
+		return nil, nil, err
+	}
+	var audio []library.AudioTrack
+	var subs []library.SubtitleTrack
+	for _, st := range raw.Streams {
+		switch st.CodecType {
+		case "audio":
+			audio = append(audio, library.AudioTrack{StreamIndex: st.Index, Language: library.CanonicalLanguage(st.Tags["language"]),
+				Title: st.Tags["title"], Codec: st.CodecName, Channels: st.Channels, Default: st.Disposition.Default == 1})
+		case "subtitle":
+			subs = append(subs, library.SubtitleTrack{StreamIndex: st.Index, Language: library.CanonicalLanguage(st.Tags["language"]),
+				Title: st.Tags["title"], Codec: st.CodecName, Forced: st.Disposition.Forced == 1, Default: st.Disposition.Default == 1})
+		}
+	}
+	return audio, subs, nil
+}
+
 // ListTorrents returns all active torrents.
 func (c *GoStormClient) ListTorrents(ctx context.Context) ([]TorrentStats, error) {
 	body := map[string]string{"action": "list"}

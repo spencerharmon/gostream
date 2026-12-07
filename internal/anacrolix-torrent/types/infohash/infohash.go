@@ -78,4 +78,3 @@ func HashBytes(b []byte) (ret T) {
 	copy(ret[:], hasher.Sum(nil))
 	return
 }
-
