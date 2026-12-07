@@ -86,10 +86,10 @@ func SetBTSets(sets *BTSets) {
 		sets.CacheSize = 128 * 1024 * 1024
 	}
 	if sets.ConnectionsLimit <= 0 {
-		sets.ConnectionsLimit = 25
+		sets.ConnectionsLimit = 60
 	}
 	if sets.TorrentDisconnectTimeout <= 0 {
-		sets.TorrentDisconnectTimeout = 30
+		sets.TorrentDisconnectTimeout = 180
 	}
 
 	if sets.ReaderReadAHead < 5 {
@@ -155,9 +155,9 @@ func SetDefaultConfig() {
 	sets := new(BTSets)
 	sets.CacheSize = 128 * 1024 * 1024 // 128 MB
 	sets.PreloadCache = 0
-	sets.ConnectionsLimit = 25
+	sets.ConnectionsLimit = 60
 	sets.RetrackersMode = 1
-	sets.TorrentDisconnectTimeout = 15
+	sets.TorrentDisconnectTimeout = 180
 	sets.ReaderReadAHead = 75 // 75%
 	sets.EnableIPv6 = true
 	sets.ResponsiveMode = true
@@ -211,9 +211,9 @@ func loadBTSets() {
 	sets := new(BTSets)
 	sets.CacheSize = 128 * 1024 * 1024 // 128 MB
 	sets.PreloadCache = 0
-	sets.ConnectionsLimit = 25
+	sets.ConnectionsLimit = 60
 	sets.RetrackersMode = 1
-	sets.TorrentDisconnectTimeout = 15
+	sets.TorrentDisconnectTimeout = 180
 	sets.ReaderReadAHead = 75 // 75%
 	sets.EnableIPv6 = true
 	sets.ResponsiveMode = true

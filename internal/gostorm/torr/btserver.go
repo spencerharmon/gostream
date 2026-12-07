@@ -161,6 +161,8 @@ func (bt *BTServer) StartTicker() {
 	defer ticker.Stop()
 	dhtSave := time.NewTicker(10 * time.Minute)
 	defer dhtSave.Stop()
+	pinKeeper := time.NewTicker(pinKeeperInterval)
+	defer pinKeeper.Stop()
 
 	bt.mu.Lock()
 	stop := bt.tickerStop
@@ -189,6 +191,8 @@ func (bt *BTServer) StartTicker() {
 			}
 		case <-dhtSave.C:
 			bt.saveDhtNodes()
+		case <-pinKeeper.C:
+			bt.logPinKeeper(bt.keepPinned())
 		case <-stop:
 			return
 		}
@@ -258,38 +262,44 @@ func (bt *BTServer) configure(ctx context.Context) {
 	bt.config.AggressivePeerManagement = settings.BTsets.AggressivePeerManagement
 	// V87-Balanced-Discovery: Optimized for Pi + home router
 	// Balance fast discovery with system safety
-	bt.config.TotalHalfOpenConns = 500          // V264: Was 800, reduced for Pi 4 stability
-	bt.config.HalfOpenConnsPerTorrent = 60      // V266: Increased from 40 for faster startup
+	// Direct, port-forwarded host (no VPN): room for many pinned torrents dialing at once.
+	bt.config.TotalHalfOpenConns = 1500
+	bt.config.HalfOpenConnsPerTorrent = 80
 	bt.config.DisableAcceptRateLimiting = false // V262: Enabled rate limiting to discard unauthorized/aggressive peers
 
 	// V230: Piece hashers per torrent (v1.55 default: 2, v1.22 used NumCPU=4)
 	bt.config.PieceHashersPerTorrent = 2
 
 	// V266: Double dial rate for aggressive discovery (default: 10/10, doubled in V264, now 40/40)
-	bt.config.DialRateLimiter = rate.NewLimiter(40, 40)
+	bt.config.DialRateLimiter = rate.NewLimiter(100, 100)
 
 	// V262: Balanced Peer Reaping & Hardening
 	// 1. KeepAliveTimeout: Send pings every 30s (was 20s). Balance between discovery and cleanup.
 	// 2. HandshakesTimeout: 5s (was 3s) to allow peers from thin swarms under VPN latency.
 	// 3. HighWater/LowWater: 200/50 — V266: HighWater increased to store more candidates from big swarms.
 	bt.config.KeepAliveTimeout = 30 * time.Second
-	bt.config.HandshakesTimeout = 5 * time.Second
-	bt.config.TorrentPeersHighWater = 200 // V266: Was 40
-	bt.config.TorrentPeersLowWater = 50   // V266: Was 25
+	// 10s: residential seeders (often NAT'd, uTP, encrypted-only) regularly need >5s to complete
+	// the MSE + BT handshake; 5s dropped most of a swarm (2026-12: ~10 of ~120 dials connected).
+	bt.config.HandshakesTimeout = 10 * time.Second
+	bt.config.TorrentPeersHighWater = 500
+	bt.config.TorrentPeersLowWater = 50 // V266: Was 25
 	bt.config.DropMutuallyCompletePeers = true
 
 	// V93-Aggressive-Discovery: Reduce timeouts to filter slow peers quickly
-	bt.config.NominalDialTimeout = 6 * time.Second // Balance: 3s -> 6s (Stability)
-	bt.config.MinDialTimeout = 2 * time.Second     // Balance: 1s -> 2s (Stability)
+	bt.config.NominalDialTimeout = 20 * time.Second // library default; 6s cut off slow/NAT'd peers
+	bt.config.MinDialTimeout = 3 * time.Second
 	//
 	// Reasoning:
 	// - 800 total: Optimal discovery vs CPU load on Pi 4
 	// - 5s/7s timeouts: Necessary to account for ProtonVPN latency overhead
 	// - EstablishedConnsPerTorrent=25 maintained (CONFIRMED OPTIMAL: 217 Mbps)
 	// Encryption/Obfuscation
+	// Prefer the encrypted (MSE) handshake and fall back to plaintext unless ForceEncrypt: many
+	// clients require encryption, and plaintext-first cost them an extra round trip that the
+	// handshake timeout often cut off.
 	bt.config.HeaderObfuscationPolicy = torrent.HeaderObfuscationPolicy{
 		RequirePreferred: settings.BTsets.ForceEncrypt,
-		Preferred:        settings.BTsets.ForceEncrypt, // Fixed: use ForceEncrypt for both to match logic
+		Preferred:        true,
 	}
 	if settings.BTsets.ForceEncrypt {
 		bt.config.CryptoProvides = mse.CryptoMethodRC4

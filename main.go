@@ -4094,6 +4094,7 @@ func main() {
 	http.HandleFunc("/api/library/remove", libHandler.Remove)
 	http.HandleFunc("/api/library/validate", libHandler.Validate)
 	http.HandleFunc("/api/library/validate/release", libHandler.ReleaseValidation)
+	http.HandleFunc("/api/library/pins", pinsHandler(libHandler.Authorize))
 
 	// Vault Mode (M6.5)
 	vaultHandler := dashboard.NewVaultHandler(warmup.DiskWarmup, gc())

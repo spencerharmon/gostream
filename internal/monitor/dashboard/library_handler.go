@@ -159,6 +159,11 @@ func writeJSON(w http.ResponseWriter, status int, body interface{}) {
 	_ = json.NewEncoder(w).Encode(body)
 }
 
+// Authorize applies the library API token check to handlers registered outside this package.
+func (h *LibraryHandler) Authorize(w http.ResponseWriter, r *http.Request) bool {
+	return h.authorize(w, r)
+}
+
 func (h *LibraryHandler) authorize(w http.ResponseWriter, r *http.Request) bool {
 	if h.cfg.AuthToken != "" {
 		if r.Header.Get("X-Gostream-Token") != h.cfg.AuthToken {

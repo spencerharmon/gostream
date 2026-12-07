@@ -262,6 +262,9 @@ func (t *Torrent) expired() bool {
 	if t.IsPriority.Load() {
 		return false // V185: Never expire if marked as high priority (active stream)
 	}
+	if t.TorrentSpec != nil && IsPinned(t.TorrentSpec.InfoHash) {
+		return false // important item: stay loaded so the swarm (incl. NAT'd seeders) stays connected
+	}
 	if t.Stat == state.TorrentGettingInfo || t.Stat == state.TorrentPreload {
 		return false // Still working, don't expire
 	}
