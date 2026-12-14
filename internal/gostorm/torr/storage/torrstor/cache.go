@@ -68,6 +68,9 @@ type Cache struct {
 	// V305: Bitmap for O(1) piece-in-range check during eviction.
 	// Replaces O(N*R) inRanges() scan with O(N) array lookup.
 	pieceInRange []bool
+
+	// Persistent piece store (diskstore.go); nil when disabled.
+	disk *diskTorrent
 }
 
 func NewCache(capacity int64, storage *Storage) *Cache {
@@ -109,6 +112,7 @@ func (c *Cache) Init(info *metainfo.Info, hash metainfo.Hash) {
 		c.pieces[i] = NewPiece(i, c)
 	}
 	c.pieceInRange = make([]bool, c.pieceCount)
+	c.disk = openDiskTorrent(hash, info)
 }
 
 func (c *Cache) SetTorrent(torr *torrent.Torrent) {
@@ -156,7 +160,9 @@ func (c *Cache) Close() error {
 
 	c.readers = nil
 	c.pieces = nil
+	disk := c.disk
 	c.muReaders.Unlock()
+	disk.close()
 
 	if settings.BTsets.RemoveCacheOnDrop {
 		name := filepath.Join(settings.BTsets.TorrentsSavePath, c.hash.HexString())
@@ -206,7 +212,7 @@ func (c *Cache) GetState() *state.CacheState {
 					Id:        p.Id,
 					Size:      p.Size,
 					Length:    c.pieceLength,
-					Completed: p.Complete.Load(),
+					Completed: p.isComplete(),
 					Priority:  priority,
 				}
 			}
@@ -424,7 +430,7 @@ func (c *Cache) setLoadPriority(ranges []Range) {
 		limit := 0
 		c.muPriority.Lock()
 		for i := readerPos; i < end && i < c.pieceCount && limit < count; i++ {
-			if !c.pieces[i].Complete.Load() {
+			if !c.pieces[i].isComplete() {
 				var prio torrenttypes.PiecePriority
 				if i == readerPos {
 					prio = torrent.PiecePriorityNow

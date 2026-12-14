@@ -85,16 +85,38 @@ func (p *Piece) WriteAt(b []byte, off int64) (n int, err error) {
 }
 
 func (p *Piece) ReadAt(b []byte, off int64) (n int, err error) {
+	// RAM first; a piece evicted from RAM (or restored after a restart) is read from disk.
+	p.mPiece.mu.RLock()
+	inRAM := p.mPiece.buffer != nil
+	p.mPiece.mu.RUnlock()
+	if !inRAM && p.cache.disk.has(p.Id) {
+		return p.cache.disk.readAt(p.Id, b, off)
+	}
 	return p.mPiece.ReadAt(b, off)
 }
 
+// isComplete: verified in RAM or on disk.
+func (p *Piece) isComplete() bool {
+	return p.Complete.Load() || p.cache.disk.has(p.Id)
+}
+
 func (p *Piece) MarkComplete() error {
+	// The engine calls this only after the piece passed its hash check: persist it.
+	if d := p.cache.disk; d != nil {
+		p.mPiece.mu.RLock()
+		if p.mPiece.buffer != nil {
+			d.queueStore(p.Id, p.mPiece.buffer)
+		}
+		p.mPiece.mu.RUnlock()
+	}
 	p.Complete.Store(true)
 	return nil
 }
 
 func (p *Piece) MarkNotComplete() error {
 	p.Complete.Store(false)
+	// Hash failure: never serve these bytes from disk again.
+	p.cache.disk.forget(p.Id)
 
 	// V-evict-guard: buffer nil = pezzo evicted dalla cache, non corruzione da peer.
 	// Evita falsi positivi AdaptiveShield durante eviction sotto pressione RAM.
@@ -169,7 +191,7 @@ func (p *Piece) MarkNotComplete() error {
 
 func (p *Piece) Completion() storage.Completion {
 	return storage.Completion{
-		Complete: p.Complete.Load(),
+		Complete: p.isComplete(),
 		Ok:       true,
 	}
 }
