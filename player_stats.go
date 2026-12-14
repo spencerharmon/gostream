@@ -67,6 +67,17 @@ func samplePlayerStreams() map[string]collector.StreamStats {
 					}
 				}
 				end = raCache.contiguousEnd(target.path, end, target.size)
+				// Pieces already verified on disk are readable without any peer: a
+				// fully downloaded title must not report "no buffer". Alternate RAM /
+				// disk runs until neither extends coverage.
+				for end < target.size {
+					next := torr.CompletedFileRunFrom(hash, target.fileID, end)
+					next = raCache.contiguousEnd(target.path, next, target.size)
+					if next <= end {
+						break
+					}
+					end = next
+				}
 				buffered := end - off
 				s.BufferedAheadBytes = &buffered
 			}
