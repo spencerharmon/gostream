@@ -86,12 +86,16 @@ func NewCache(capacity int64, storage *Storage) *Cache {
 	}
 	// V227: Background cleaning goroutine
 	safeGo(func() {
+		idle := time.NewTicker(idleReleaseEvery)
+		defer idle.Stop()
 		for {
 			select {
 			case <-ret.cleanStop:
 				return
 			case <-ret.cleanTrigger:
 				ret.cleanPieces()
+			case <-idle.C:
+				ret.releaseIdlePersisted()
 			}
 		}
 	})
@@ -172,6 +176,39 @@ func (c *Cache) Close() error {
 	}
 
 	return nil
+}
+
+// idleReleaseEvery is how often a torrent with no active reader drops RAM copies of pieces
+// that are already in the persistent piece store.
+const idleReleaseEvery = 30 * time.Second
+
+// releaseIdlePersisted frees the RAM buffers of a torrent nobody is reading, for pieces the
+// persistent store already holds (they stay complete and are read from disk if needed). Loaded
+// but idle torrents (swarm keep-alive, validation, paused players) otherwise each pin up to
+// CacheSize of RAM; with dozens loaded that kept gostream's live heap above GOMEMLIMIT and the
+// GC running continuously. No-op without the store or while any reader is active.
+func (c *Cache) releaseIdlePersisted() {
+	if c.disk == nil || c.activeReaders.Load() > 0 || c.isClosed.Load() || !c.muRemove.TryLock() {
+		return
+	}
+	defer c.muRemove.Unlock()
+	c.muReaders.RLock()
+	var release []*Piece
+	for _, p := range c.pieces {
+		p.mPiece.mu.RLock()
+		inRAM := p.mPiece.buffer != nil
+		p.mPiece.mu.RUnlock()
+		if inRAM && c.disk.has(p.Id) {
+			release = append(release, p)
+		}
+	}
+	c.muReaders.RUnlock()
+	for _, p := range release {
+		if c.activeReaders.Load() > 0 {
+			return // a reader arrived: keep the rest hot
+		}
+		c.removePiece(p)
+	}
 }
 
 func (c *Cache) removePiece(piece *Piece) {
